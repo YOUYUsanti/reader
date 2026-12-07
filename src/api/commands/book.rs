@@ -4757,6 +4757,8 @@ mod tests {
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
         SEARCH_CANCEL_REQUEST_TTL,
         is_volume_placeholder_url,
+        acquire_per_source_semaphore,
+        PER_SOURCE_SEARCH_MAX_CONCURRENCY,
     };
     use crate::error::error::AppError;
     use crate::model::book_chapter::BookChapter;
