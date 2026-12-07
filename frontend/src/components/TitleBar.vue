@@ -39,7 +39,12 @@
       <button class="tb-btn" title="最小化" @click="minimize">
         <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
       </button>
-      <button class="tb-btn" :title="isMaximized ? '还原' : '最大化'" @click="toggleMaximize">
+      <button
+        class="tb-btn"
+        :disabled="appStore.miniMode"
+        :title="appStore.miniMode ? '迷你模式下不可最大化' : (isMaximized ? '还原' : '最大化')"
+        @click="toggleMaximize"
+      >
         <svg v-if="isMaximized" viewBox="0 0 12 12" width="12" height="12"><rect x="2.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2" /><path d="M4.5 2.5V4M9.5 4.5H8M4.5 7.5H8" stroke="currentColor" stroke-width="1.2" /></svg>
         <svg v-else viewBox="0 0 12 12" width="12" height="12"><rect x="2.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg>
       </button>
@@ -135,7 +140,7 @@ async function minimize() {
   await appWindow?.minimize()
 }
 async function toggleMaximize() {
-  if (!appWindow) return
+  if (!appWindow || appStore.miniMode) return
   const m = await appWindow.isMaximized()
   if (m) {
     await appWindow.unmaximize()
@@ -299,12 +304,17 @@ onBeforeUnmount(() => cleanup())
   outline: none;
 }
 
-.tb-btn:hover {
+.tb-btn:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.tb-btn:hover:not(:disabled) {
   background: var(--color-bg-hover);
   opacity: 1;
 }
 
-.reader-titlebar .tb-btn:hover {
+.reader-titlebar .tb-btn:hover:not(:disabled) {
   background: rgba(127, 127, 127, 0.14);
 }
 

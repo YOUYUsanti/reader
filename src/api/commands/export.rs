@@ -11,15 +11,13 @@ use once_cell::sync::Lazy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::ipc::Channel;
-use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 
 use crate::api::commands::book::{normalized_url_arg, resolve_book_source};
-use crate::api::commands::window::reapply_window_opacity;
+use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::AppState;
-use crate::app::window_state::WindowStateStore;
 use crate::error::error::{ApiResponse, AppError};
 use crate::export::epub;
 use crate::model::book::Book;
@@ -61,52 +59,6 @@ impl PickFolderGuard {
 impl Drop for PickFolderGuard {
     fn drop(&mut self) {
         PICK_FOLDER_ACTIVE.store(false, Ordering::SeqCst);
-    }
-}
-
-/// 打开原生目录选择框期间临时解除窗口置顶，避免全屏置顶态（`WS_EX_TOPMOST`）把目录框盖住；
-/// 无论选定目录、取消、出错还是异常展开，离开作用域时都无条件按窗口模式恢复置顶与透明度。
-struct TopmostRestoreGuard {
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-    was_topmost: bool,
-}
-
-impl TopmostRestoreGuard {
-    fn suspend_if_needed(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Self {
-        let was_topmost = app
-            .try_state::<Mutex<WindowStateStore>>()
-            .and_then(|store| store.inner().lock().ok().and_then(|g| g.load()))
-            .map(|state| state.mini_mode)
-            .unwrap_or(false);
-        if was_topmost {
-            let _ = window.set_always_on_top(false);
-            reapply_window_opacity(&window);
-        }
-        Self {
-            window,
-            app,
-            was_topmost,
-        }
-    }
-}
-
-impl Drop for TopmostRestoreGuard {
-    fn drop(&mut self) {
-        if !self.was_topmost {
-            return;
-        }
-        let should_restore = self
-            .app
-            .try_state::<Mutex<WindowStateStore>>()
-            .and_then(|store| store.inner().lock().ok().and_then(|g| g.load()))
-            .map(|state| state.mini_mode)
-            .unwrap_or(true);
-        if should_restore {
-            let _ = self.window.set_always_on_top(true);
-            reapply_window_opacity(&self.window);
-        }
-        let _ = self.window.set_focus();
     }
 }
 

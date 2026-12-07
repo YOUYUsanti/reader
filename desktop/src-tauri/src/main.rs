@@ -376,8 +376,9 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
         // 只记下意图, 显示时再最大化 —— 见 RevealState::maximize 的说明。
         reveal_state.maximize.store(true, Ordering::SeqCst);
     }
-    // 迷你模式: 自动置顶, 并在下次启动时仍以迷你尺寸建窗(见 resolve)。
+    // 迷你模式: 自动置顶并禁用原生最大化, 并在下次启动时仍以迷你尺寸建窗(见 resolve)。
     if geometry.mini_mode {
+        let _ = window.set_maximizable(false);
         let _ = window.set_always_on_top(true);
     }
 

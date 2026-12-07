@@ -1,6 +1,6 @@
+use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::AppState;
 use serde_json::Value;
-use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::error::error::{ApiResponse, AppError};
@@ -129,6 +129,7 @@ pub struct SaveBookmarkExportRequest {
 /// 原生下载，不经过这条 IPC。
 #[tauri::command]
 pub async fn save_bookmark_export_as(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     req: SaveBookmarkExportRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
@@ -148,19 +149,24 @@ pub async fn save_bookmark_export_as(
             ))
         }
     };
-    let mut dialog = app
-        .dialog()
+    let _topmost_guard = TopmostRestoreGuard::suspend_if_needed(window.clone(), app.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Windows 上不指定 parent 时，rfd 会新建一个没有应用归属的对话框；
+    // WebView 窗口仍在前台（或处于迷你置顶态）时，保存框可能跑到应用后面。
+    // 绑定调用窗 + 临时撤顶保险丝 + 异步回调，保证模态层级且不阻塞 Tokio worker。
+    app.dialog()
         .file()
         .set_title("保存书签")
         .set_file_name(file_name)
-        .add_filter(label, &extensions);
-    // Windows 上不指定 parent 时，rfd 会新建一个没有应用归属的对话框；
-    // WebView 窗口仍在前台时，保存框可能跑到应用后面。绑定主窗口后由系统
-    // 保证模态层级与任务栏激活顺序。
-    if let Some(window) = app.get_webview_window("main") {
-        dialog = dialog.set_parent(&window);
-    }
-    let Some(file) = dialog.blocking_save_file() else {
+        .add_filter(label, &extensions)
+        .set_parent(&window)
+        .save_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let Some(file) = rx
+        .await
+        .map_err(|_| AppError::BadRequest("保存对话框意外中断，请重试".to_string()))?
+    else {
         return Ok(ApiResponse::ok(serde_json::json!({
             "saved": false,
             "cancelled": true

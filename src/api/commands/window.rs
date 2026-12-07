@@ -103,6 +103,76 @@ pub fn reapply_window_opacity(window: &tauri::WebviewWindow) {
     let _ = apply_window_opacity(window, opacity);
 }
 
+/// 判定原生对话框关闭后是否应恢复窗口置顶态。
+///
+/// - 若对话框打开前并非因迷你模式置顶（而是常规窗口实际处于置顶态），关闭后无条件恢复原置顶；
+/// - 若打开前因迷你模式置顶，关闭时仅在仍处于迷你模式（或无法读到最新模式）时恢复，避免用户已退出迷你后又被强行置顶。
+fn should_restore_topmost_after_dialog(
+    entered_mini_mode: bool,
+    actual_topmost: bool,
+    current_mini_mode: Option<bool>,
+) -> bool {
+    if !entered_mini_mode && !actual_topmost {
+        return false;
+    }
+    if !entered_mini_mode && actual_topmost {
+        return true;
+    }
+    current_mini_mode.unwrap_or(true)
+}
+
+/// 打开原生文件/目录对话框期间临时解除窗口置顶，避免全屏或迷你置顶态（`WS_EX_TOPMOST`）
+/// 把系统对话框盖在主窗背后；无论选定、取消、出错还是异常展开，离开作用域时都按对称判据恢复。
+pub(crate) struct TopmostRestoreGuard {
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    entered_mini_mode: bool,
+    actual_topmost: bool,
+}
+
+impl TopmostRestoreGuard {
+    pub(crate) fn suspend_if_needed(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Self {
+        let entered_mini_mode = app
+            .try_state::<Mutex<WindowStateStore>>()
+            .and_then(|store| store.inner().lock().ok().and_then(|g| g.load()))
+            .map(|state| state.mini_mode)
+            .unwrap_or(false);
+        let actual_topmost = window.is_always_on_top().unwrap_or(false);
+        if entered_mini_mode || actual_topmost {
+            let _ = window.set_always_on_top(false);
+            reapply_window_opacity(&window);
+        }
+        Self {
+            window,
+            app,
+            entered_mini_mode,
+            actual_topmost,
+        }
+    }
+}
+
+impl Drop for TopmostRestoreGuard {
+    fn drop(&mut self) {
+        if !self.entered_mini_mode && !self.actual_topmost {
+            return;
+        }
+        let current_mini_mode = self
+            .app
+            .try_state::<Mutex<WindowStateStore>>()
+            .and_then(|store| store.inner().lock().ok().and_then(|g| g.load()))
+            .map(|state| state.mini_mode);
+        if should_restore_topmost_after_dialog(
+            self.entered_mini_mode,
+            self.actual_topmost,
+            current_mini_mode,
+        ) {
+            let _ = self.window.set_always_on_top(true);
+            reapply_window_opacity(&self.window);
+        }
+        let _ = self.window.set_focus();
+    }
+}
+
 /// 统一显示主窗口的入口。
 ///
 /// 老板键、托盘和单实例唤起都走这里，确保每次都重放整窗透明度并取消最小化；
@@ -266,8 +336,9 @@ pub fn toggle_mini_mode(app: tauri::AppHandle) -> Result<WindowMode, String> {
     //    下限(420×320)抬回去, 用户永远缩不到目标尺寸。
     let _ = window.set_min_size(Some(tauri::LogicalSize::new(min_size.0, min_size.1)));
     if entering_mini {
-        // 最大化与迷你模式互斥: 先还原, 否则在最大化状态下 set_size 不生效。
+        // 最大化与迷你模式互斥: 先还原并原生禁最大化, 否则在最大化状态下 set_size 不生效且双击/Win+↑ 可再次撑满。
         let _ = window.unmaximize();
+        let _ = window.set_maximizable(false);
         let (mut width, mut height) = state.mini_size();
         let (mut x, mut y) = state.mini_position();
         if is_polluted_fullscreen_mini(width, height, x, y, &monitors) {
@@ -292,6 +363,8 @@ pub fn toggle_mini_mode(app: tauri::AppHandle) -> Result<WindowMode, String> {
         }
         let _ = window.set_always_on_top(true);
     } else {
+        // 退出迷你模式时必须先恢复原生可最大化能力，否则随后的 maximize() 不会生效。
+        let _ = window.set_maximizable(true);
         let (size, position, maximized) = sanitize(state, &monitors, min_size);
         let _ = window.set_size(size);
         match position {
@@ -385,7 +458,9 @@ pub fn configure_boss_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_window_opacity, WINDOW_OPACITY_MIN};
+    use super::{
+        normalize_window_opacity, should_restore_topmost_after_dialog, WINDOW_OPACITY_MIN,
+    };
 
     /// 默认必须是 1：老用户升级后窗口不能突然变半透明。
     #[test]
@@ -414,5 +489,28 @@ mod tests {
         assert_eq!(normalize_window_opacity(f64::NAN), 1.0);
         assert_eq!(normalize_window_opacity(f64::INFINITY), 1.0);
         assert_eq!(normalize_window_opacity(f64::NEG_INFINITY), 1.0);
+    }
+
+    /// 非迷你窗口本身置顶时，取消/关闭对话框后必须无条件恢复原置顶态。
+    #[test]
+    fn topmost_guard_restores_non_mini_topmost_window() {
+        assert!(should_restore_topmost_after_dialog(false, true, Some(false)));
+        assert!(should_restore_topmost_after_dialog(false, true, None));
+    }
+
+    /// 迷你模式下进入对话框：仍处于迷你模式则恢复置顶，期间已退出迷你模式则不再强行置顶。
+    #[test]
+    fn topmost_guard_respects_mini_mode_exit_during_dialog() {
+        assert!(should_restore_topmost_after_dialog(true, true, Some(true)));
+        assert!(should_restore_topmost_after_dialog(true, false, Some(true)));
+        assert!(!should_restore_topmost_after_dialog(true, true, Some(false)));
+        assert!(should_restore_topmost_after_dialog(true, true, None));
+    }
+
+    /// 普通非置顶窗口既不撤顶也不恢复置顶。
+    #[test]
+    fn topmost_guard_noop_when_not_topmost() {
+        assert!(!should_restore_topmost_after_dialog(false, false, Some(false)));
+        assert!(!should_restore_topmost_after_dialog(false, false, Some(true)));
     }
 }

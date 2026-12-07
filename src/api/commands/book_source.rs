@@ -1,3 +1,4 @@
+use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
@@ -1760,16 +1761,24 @@ pub async fn read_source_file(
 /// export. Browser callers should keep using the frontend download fallback.
 #[tauri::command]
 pub async fn export_book_sources_to_file(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     sources: Vec<BookSource>,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
-    let Some(file) = app
-        .dialog()
+    let _topmost_guard = TopmostRestoreGuard::suspend_if_needed(window.clone(), app.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
         .file()
         .set_title("导出书源")
         .set_file_name(format!("reader-book-sources-{}.json", export_timestamp()))
         .add_filter("JSON 文件", &["json"])
-        .blocking_save_file()
+        .set_parent(&window)
+        .save_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let Some(file) = rx
+        .await
+        .map_err(|_| AppError::BadRequest("保存对话框意外中断，请重试".to_string()))?
     else {
         return Ok(ApiResponse::ok(serde_json::json!({"saved": false, "cancelled": true})));
     };

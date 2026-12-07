@@ -1,3 +1,4 @@
+use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
@@ -239,6 +240,7 @@ pub async fn get_webdav_file(
 
 #[tauri::command]
 pub async fn save_webdav_file_as(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     req: WebdavPathRequest,
@@ -258,13 +260,20 @@ pub async fn save_webdav_file_as(
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("reader-backup.zip");
-    let Some(file) = app
-        .dialog()
+    let _topmost_guard = TopmostRestoreGuard::suspend_if_needed(window.clone(), app.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
         .file()
         .set_title("下载备份")
         .set_file_name(file_name)
         .add_filter("备份文件", &["zip", "json"])
-        .blocking_save_file()
+        .set_parent(&window)
+        .save_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let Some(file) = rx
+        .await
+        .map_err(|_| AppError::BadRequest("保存对话框意外中断，请重试".to_string()))?
     else {
         return Ok(ApiResponse::ok(serde_json::json!({"saved": false, "cancelled": true})));
     };
@@ -672,18 +681,26 @@ pub async fn download_legado_webdav_backup(
 
 #[tauri::command]
 pub async fn save_legado_webdav_backup_as(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     req: LegadoWebdavBackupRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
     let file_name = req.filename.clone();
     let binary = download_legado_webdav_backup(req).await?;
-    let Some(file) = app
-        .dialog()
+    let _topmost_guard = TopmostRestoreGuard::suspend_if_needed(window.clone(), app.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
         .file()
         .set_title("下载网盘备份")
         .set_file_name(&file_name)
         .add_filter("ZIP 备份", &["zip"])
-        .blocking_save_file()
+        .set_parent(&window)
+        .save_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let Some(file) = rx
+        .await
+        .map_err(|_| AppError::BadRequest("保存对话框意外中断，请重试".to_string()))?
     else {
         return Ok(ApiResponse::ok(serde_json::json!({"saved": false, "cancelled": true})));
     };
