@@ -88,9 +88,13 @@ impl WindowState {
 /// 写盘节流: 拖拽窗口会连续触发 Resized/Moved, 不能每次都落盘。
 const SAVE_THROTTLE: Duration = Duration::from_millis(1000);
 
+/// 模式切换期间忽略瞬态 Resized/Moved 写盘的宽限期，防止 unmaximize/set_size 串写另一套几何。
+const MODE_TRANSITION_SUPPRESS: Duration = Duration::from_millis(500);
+
 pub struct WindowStateStore {
     path: PathBuf,
     last_save: Option<Instant>,
+    suppress_persist_until: Option<Instant>,
     /// 上次读写到的状态。事件处理里每个节流窗口都会用到它, 缓存避免反复读盘;
     /// 最大化与迷你模式也靠它保留另一套几何信息。
     cached: Option<WindowState>,
@@ -105,6 +109,7 @@ impl WindowStateStore {
         Self {
             path,
             last_save: None,
+            suppress_persist_until: None,
             cached,
         }
     }
@@ -113,9 +118,25 @@ impl WindowStateStore {
         self.cached
     }
 
+    pub fn begin_mode_transition(&mut self) {
+        self.suppress_persist_until = Some(Instant::now() + MODE_TRANSITION_SUPPRESS);
+    }
+
+    pub fn end_mode_transition(&mut self) {
+        self.suppress_persist_until = None;
+    }
+
+    pub fn is_in_mode_transition(&self) -> bool {
+        self.suppress_persist_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// 距离上次写盘是否已超过节流窗口。拖动窗口会连续触发 Resized/Moved,
     /// 逐次落盘既浪费又可能截断正在写入的文件。
     pub fn should_save_now(&mut self) -> bool {
+        if self.is_in_mode_transition() {
+            return false;
+        }
         let now = Instant::now();
         match self.last_save {
             Some(last) if now.duration_since(last) < SAVE_THROTTLE => false,
@@ -172,7 +193,11 @@ pub fn merge(state: WindowState, geometry: Option<Geometry>, maximized: bool) ->
     let mut state = state;
 
     if state.mini_mode {
-        // 最大化与迷你模式互斥, 这里不需要处理 maximized。
+        // 最大化与迷你模式互斥: 若系统在迷你态下收到最大化/过渡期整屏事件，
+        // 绝不能把整屏矩形写进 mini_* 槽，否则下次启动会变成“全屏永久置顶”并盖死系统弹窗。
+        if maximized {
+            return state;
+        }
         if let Some(geometry) = geometry {
             state.mini_width = Some(geometry.width);
             state.mini_height = Some(geometry.height);
@@ -326,6 +351,29 @@ pub fn sanitize_geometry(
     (LogicalSize::new(width, height), position)
 }
 
+/// 判断迷你模式保存的矩形是否已被最大化/整屏几何污染。
+///
+/// 正常迷你模式是紧凑悬浮窗；如果保存的 `mini_width`/`mini_height` 同时覆盖目标显示器
+/// 92% 以上的宽高，说明它曾被最大化或模式切换过渡期事件污染，继续以迷你模式启动会产生
+/// “肉眼像普通全屏、实际却 `always_on_top` 盖住系统弹窗”的隐患。
+pub fn is_polluted_fullscreen_mini(
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64,
+    monitors: &[MonitorRect],
+) -> bool {
+    let center_x = x + width * 0.5;
+    let center_y = y + height * 0.5;
+    let Some(monitor) = monitor_containing(monitors, center_x, center_y).or_else(|| monitors.first()) else {
+        return false;
+    };
+    monitor.width > 0.0
+        && monitor.height > 0.0
+        && width >= monitor.width * 0.92
+        && height >= monitor.height * 0.92
+}
+
 /// 把保存的状态裁剪成安全值。
 pub fn sanitize(
     state: WindowState,
@@ -395,28 +443,39 @@ impl InitialGeometry {
         // `sanitize_geometry` 在位置越界时会用首元素夹取尺寸上限 —— 两处必须
         // 用同一份列表, 否则该不变量在这里会悄悄失效。
         let monitors = monitor_rects(window);
+        Self::resolve_with_monitors(Some(saved), &monitors)
+    }
+
+    /// 纯函数版初始几何解析（便于单测覆盖存量全屏 `mini_mode` 自愈逻辑）。
+    pub fn resolve_with_monitors(saved: Option<WindowState>, monitors: &[MonitorRect]) -> Self {
+        let Some(saved) = saved else {
+            return Self::fallback();
+        };
 
         // 迷你模式: 直接用迷你几何建窗, 并且不恢复最大化(两者互斥)。
+        // 若存量状态中的 mini 尺寸已被整屏最大化污染，自动自愈回常规模式，避免永久全屏置顶。
         if saved.mini_mode {
             let (width, height) = saved.mini_size();
             let (x, y) = saved.mini_position();
-            let (size, position) = sanitize_geometry(
-                width,
-                height,
-                x,
-                y,
-                &monitors,
-                Self::min_size_for(true),
-            );
-            return Self {
-                size,
-                position,
-                maximized: false,
-                mini_mode: true,
-            };
+            if !is_polluted_fullscreen_mini(width, height, x, y, monitors) {
+                let (size, position) = sanitize_geometry(
+                    width,
+                    height,
+                    x,
+                    y,
+                    monitors,
+                    Self::min_size_for(true),
+                );
+                return Self {
+                    size,
+                    position,
+                    maximized: false,
+                    mini_mode: true,
+                };
+            }
         }
 
-        let (size, position, maximized) = sanitize(saved, &monitors, Self::min_size_for(false));
+        let (size, position, maximized) = sanitize(saved, monitors, Self::min_size_for(false));
         Self {
             size,
             position,
@@ -900,5 +959,73 @@ mod tests {
         assert_eq!(merged.width, 900.0);
         assert_eq!(merged.x, 11.0);
         assert_eq!(merged.y, 12.0);
+    }
+
+    /// 迷你模式下收到最大化事件时，绝不能把整屏矩形写进 mini_* 槽。
+    #[test]
+    fn merge_in_mini_mode_ignores_maximized_fullscreen_geometry() {
+        let state = WindowState {
+            mini_mode: true,
+            mini_width: Some(360.0),
+            mini_height: Some(260.0),
+            mini_x: Some(120.0),
+            mini_y: Some(80.0),
+            ..Default::default()
+        };
+        let merged = merge(state, Some(geometry(1706.67, 1018.67, -7.33, -7.33)), true);
+
+        assert!(merged.mini_mode);
+        assert_eq!(merged.mini_size(), (360.0, 260.0));
+        assert_eq!(merged.mini_position(), (120.0, 80.0));
+    }
+
+    /// 存量被整屏污染的 mini_mode 配置在启动解析时自动自愈回常规模式，合法小窗不受影响。
+    #[test]
+    fn resolve_with_monitors_self_heals_polluted_fullscreen_mini_mode() {
+        let monitors = [monitor(0.0, 0.0, 1706.67, 1066.67)];
+        let polluted = WindowState {
+            width: 1706.67,
+            height: 1018.67,
+            x: -7.33,
+            y: -7.33,
+            maximized: true,
+            mini_mode: true,
+            mini_width: Some(1706.67),
+            mini_height: Some(1018.67),
+            mini_x: Some(-7.33),
+            mini_y: Some(-7.33),
+        };
+        let resolved = InitialGeometry::resolve_with_monitors(Some(polluted), &monitors);
+        assert!(!resolved.mini_mode);
+        assert!(resolved.maximized);
+
+        let legitimate = WindowState {
+            mini_mode: true,
+            mini_width: Some(420.0),
+            mini_height: Some(320.0),
+            mini_x: Some(100.0),
+            mini_y: Some(100.0),
+            ..Default::default()
+        };
+        let resolved_legit = InitialGeometry::resolve_with_monitors(Some(legitimate), &monitors);
+        assert!(resolved_legit.mini_mode);
+        assert!(!resolved_legit.maximized);
+        assert_eq!(resolved_legit.size.width, 420.0);
+        assert_eq!(resolved_legit.size.height, 320.0);
+    }
+
+    #[test]
+    fn mode_transition_suppresses_intermediate_saves_until_ended() {
+        let path = std::env::temp_dir().join(format!(
+            "reader_window_state_trans_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let mut store = WindowStateStore::new(path);
+        assert!(store.should_save_now());
+        store.begin_mode_transition();
+        assert!(store.is_in_mode_transition());
+        assert!(!store.should_save_now());
+        store.end_mode_transition();
+        assert!(!store.is_in_mode_transition());
     }
 }

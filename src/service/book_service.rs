@@ -1629,8 +1629,27 @@ impl BookService {
         base_url: &str,
         key: &str,
     ) -> Result<FetchResponse, AppError> {
+        self.fetch_source_url_cancellable(user_ns, source, url_rule, base_url, key, None)
+            .await
+    }
+
+    async fn fetch_source_url_cancellable(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        url_rule: &str,
+        base_url: &str,
+        key: &str,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<FetchResponse, AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         let spec = self.analyze_request(user_ns, source, url_rule, key, 1, base_url).await?;
-        let res = self.fetch_with_rate(user_ns, source, spec).await?;
+        let res = self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await?;
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         self.check_source_response(user_ns, source, res).await
     }
 
@@ -2353,6 +2372,32 @@ impl BookService {
             .await
     }
 
+    pub async fn get_chapter_list_cancellable(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Vec<BookChapter>, AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
+        if let Ok(Some(cached)) = self.load_chapter_list_cache(user_ns, toc_url).await {
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+        let (chapters, _) = self
+            .get_chapter_list_with_pagination(user_ns, source, toc_url, cancel)
+            .await?;
+        if !chapters.is_empty() && !is_cancelled(cancel) {
+            let _ = self
+                .save_chapter_list_cache(user_ns, toc_url, &chapters)
+                .await;
+        }
+        Ok(chapters)
+    }
+
     pub async fn get_chapter_list_with_cache(
         &self,
         user_ns: &str,
@@ -2369,7 +2414,7 @@ impl BookService {
             }
         }
         let (chapters, _) = self
-            .get_chapter_list_with_pagination(user_ns, source, toc_url)
+            .get_chapter_list_with_pagination(user_ns, source, toc_url, None)
             .await?;
         // Save to cache
         let _ = self
@@ -2574,15 +2619,21 @@ impl BookService {
         user_ns: &str,
         source: &BookSource,
         toc_url: &str,
+        cancel: Option<&CancelSignal>,
     ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+        const MAX_TOC_PAGES: usize = 200;
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
         let mut seen_chapter_urls = std::collections::HashSet::new();
         let mut chapter_index = 0i32;
 
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
+
         // Fetch first page
         let res = self
-            .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
+            .fetch_source_url_cancellable(user_ns, source, toc_url, &source.book_source_url, "", cancel)
             .await?;
         let (chapters, next_urls) =
             self.parse_toc_page(user_ns, source, &res, toc_url).await?;
@@ -2612,15 +2663,23 @@ impl BookService {
             .collect();
 
         if pending_urls.len() > 1 {
-            // Multiple URLs from option dropdown - fetch all pages
+            // Multiple URLs from option dropdown - fetch all pages (capped)
             for url in pending_urls {
+                if is_cancelled(cancel) {
+                    return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+                }
                 if visited_page_urls.contains(&url) {
                     continue;
+                }
+                if visited_page_urls.len() >= MAX_TOC_PAGES {
+                    return Err(AppError::BadRequest(format!(
+                        "目录分页超过上限（{MAX_TOC_PAGES} 页），疑似书源循环分页，已中止解析"
+                    )));
                 }
                 visited_page_urls.insert(url.clone());
 
                 let res = self
-                    .fetch_source_url(user_ns, source, &url, &source.book_source_url, "")
+                    .fetch_source_url_cancellable(user_ns, source, &url, &source.book_source_url, "", cancel)
                     .await?;
                 let (chapters, _) = self.parse_toc_page(user_ns, source, &res, toc_url).await?;
 
@@ -2639,16 +2698,24 @@ impl BookService {
                 }
             }
         } else if pending_urls.len() == 1 {
-            // Single next page link - follow sequentially
+            // Single next page link - follow sequentially (capped)
             let mut current_url = pending_urls[0].clone();
             loop {
+                if is_cancelled(cancel) {
+                    return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+                }
                 if visited_page_urls.contains(&current_url) {
                     break;
+                }
+                if visited_page_urls.len() >= MAX_TOC_PAGES {
+                    return Err(AppError::BadRequest(format!(
+                        "目录分页超过上限（{MAX_TOC_PAGES} 页），疑似书源循环分页，已中止解析"
+                    )));
                 }
                 visited_page_urls.insert(current_url.clone());
 
                 let res = self
-                    .fetch_source_url(user_ns, source, &current_url, &source.book_source_url, "")
+                    .fetch_source_url_cancellable(user_ns, source, &current_url, &source.book_source_url, "", cancel)
                     .await?;
                 let (chapters, next_urls) = self.parse_toc_page(user_ns, source, &res, toc_url).await?;
 
@@ -2838,6 +2905,27 @@ impl BookService {
             .await
     }
 
+    pub async fn get_content_cancellable(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<String, AppError> {
+        self.get_content_inner(
+            user_ns,
+            book_url,
+            source,
+            chapter_url,
+            None,
+            false,
+            None,
+            cancel,
+        )
+        .await
+    }
+
     /// 与 `get_content` 相同, 但把加载阶段回调出去, 供前端显示"卡在哪一步"。
     ///
     /// 读正文统一走"本地优先": 缓存里有内容就直接返回(见下方缓存命中分支), 只有
@@ -2862,6 +2950,7 @@ impl BookService {
             chapter_title,
             false,
             on_stage,
+            None,
         )
         .await
     }
@@ -2876,7 +2965,12 @@ impl BookService {
         chapter_title: Option<&str>,
         ignore_cache: bool,
         on_stage: Option<&(dyn Fn(ContentLoadStage) + Send + Sync)>,
+        cancel: Option<&CancelSignal>,
     ) -> Result<String, AppError> {
+        const MAX_CONTENT_PAGES: usize = 100;
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         let notify = |stage: ContentLoadStage| {
             if let Some(callback) = on_stage {
                 callback(stage);
@@ -2912,18 +3006,26 @@ impl BookService {
         let mut current_url = chapter_url.to_string();
         let book_ctx = self.js_book_context(user_ns, book_url, chapter_url).await;
 
-        // Follow pagination to get all content pages
+        // Follow pagination to get all content pages (capped)
         loop {
+            if is_cancelled(cancel) {
+                return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+            }
             if visited_urls.contains(&current_url) {
                 tracing::debug!("get_content detected loop, breaking");
                 break;
+            }
+            if visited_urls.len() >= MAX_CONTENT_PAGES {
+                return Err(AppError::BadRequest(format!(
+                    "章节正文分页超过上限（{MAX_CONTENT_PAGES} 页），疑似书源循环分页"
+                )));
             }
             visited_urls.insert(current_url.clone());
 
             notify(ContentLoadStage::Fetching);
             tracing::debug!("get_content fetching: {}", current_url);
             let res = match self
-                .fetch_source_url(user_ns, source, &current_url, &source.book_source_url, "")
+                .fetch_source_url_cancellable(user_ns, source, &current_url, &source.book_source_url, "", cancel)
                 .await
             {
                 Ok(res) => res,
@@ -4324,7 +4426,7 @@ impl BookService {
         chapter_url: &str,
     ) -> Result<(), AppError> {
         let content = self
-            .get_content_inner(user_ns, book_url, source, chapter_url, None, true, None)
+            .get_content_inner(user_ns, book_url, source, chapter_url, None, true, None, None)
             .await?;
         if content.trim().is_empty()
             || !self.is_chapter_cached(user_ns, book_url, chapter_url).await

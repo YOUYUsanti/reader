@@ -245,3 +245,74 @@ export function calcExportProgressPercent(params: {
     : 0
   return Math.min(100, Math.max(0, Math.round(((params.finishedBookCount + chapterPart) / total) * 100)))
 }
+
+/** 归一化系统目录选择框返回值，取消或空串时返回 null。 */
+export function normalizePickedExportFolder(
+  selected: string | string[] | null | undefined,
+): string | null {
+  const raw = Array.isArray(selected) ? selected[0] : selected
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+export type ExportProgressStage = '' | 'toc' | 'content' | 'writing'
+
+/** 生成导出进度条下方的可读阶段提示，区分未收到后端 ACK 与真实后端阶段。 */
+export function resolveExportProgressHint(params: {
+  chapterTotal: number
+  chapterTitle: string
+  stage?: ExportProgressStage
+  failedChapters?: number
+  cancelling?: boolean
+}): string {
+  if (params.cancelling) return '正在取消导出…'
+  const title = params.chapterTitle.trim()
+  const failedSuffix = (params.failedChapters ?? 0) > 0
+    ? `（${params.failedChapters} 章失败）`
+    : ''
+  if (title) return `${title}${failedSuffix}`
+  if (params.stage === 'toc') return '正在解析书籍目录…'
+  if (params.stage === 'writing') return `正在写入导出文件…${failedSuffix}`
+  if (params.stage === 'content' || params.chapterTotal > 0) {
+    return `正在抓取章节正文…${failedSuffix}`
+  }
+  return '正在启动导出任务…'
+}
+
+/** 构造导出终态 Toast 文案与级别，区分取消、部分章节失败与整书失败。 */
+export function formatExportCompletionMessage(payload: {
+  succeeded?: number
+  failed?: number
+  failedChapters?: number
+  folder?: string
+  cancelled?: boolean
+}): { text: string; type: 'success' | 'warning' | 'error' } {
+  const ok = payload.succeeded ?? 0
+  const fail = payload.failed ?? 0
+  const failedChapters = payload.failedChapters ?? 0
+  const folder = payload.folder ?? ''
+
+  if (payload.cancelled) {
+    return {
+      text: ok > 0 ? `已取消导出（已完成 ${ok} 本）` : '已取消导出',
+      type: 'warning',
+    }
+  }
+  if (fail > 0) {
+    return {
+      text: `成功 ${ok} 本，失败 ${fail} 本`,
+      type: ok > 0 ? 'warning' : 'error',
+    }
+  }
+  if (failedChapters > 0) {
+    return {
+      text: `已导出 ${ok} 本到: ${folder}（${failedChapters} 章抓取失败已留空）`,
+      type: 'warning',
+    }
+  }
+  return {
+    text: `已导出 ${ok} 本到: ${folder}`,
+    type: 'success',
+  }
+}

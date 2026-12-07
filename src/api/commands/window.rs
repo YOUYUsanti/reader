@@ -6,8 +6,8 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::app::window_state::{
-    capture, monitor_rects, sanitize, sanitize_geometry, InitialGeometry, WindowState,
-    WindowStateStore,
+    capture, is_polluted_fullscreen_mini, monitor_rects, sanitize, sanitize_geometry,
+    InitialGeometry, WindowState, WindowStateStore,
 };
 
 /// 窗口整体不透明度的下限。低于该值时文字与控件会淡到几乎不可读，
@@ -249,11 +249,17 @@ pub fn toggle_mini_mode(app: tauri::AppHandle) -> Result<WindowMode, String> {
     let min_size = InitialGeometry::min_size_for(entering_mini);
 
     // 1) 先把当前几何固化到"切换前"的那一套, 并翻转模式标志落盘。
+    //    同时开启模式切换写盘静默期，阻止 unmaximize/set_size 的中间过渡事件串写另一套几何。
     if let Some(captured) = capture(&window, Some(state)) {
         state = captured;
     }
     state.mini_mode = entering_mini;
-    write_state(&app, state)?;
+    if let Some(store) = app.try_state::<Mutex<WindowStateStore>>() {
+        if let Ok(mut guard) = store.inner().lock() {
+            guard.begin_mode_transition();
+            guard.save(state);
+        }
+    }
 
     // 2) 再做窗口操作。此时事件回调看到的 mode 已经是新值, 会写入正确的那一套。
     //    窗口下限必须跟着切换: 迷你模式用更小的下限, 否则 320×240 会被常规
@@ -262,8 +268,18 @@ pub fn toggle_mini_mode(app: tauri::AppHandle) -> Result<WindowMode, String> {
     if entering_mini {
         // 最大化与迷你模式互斥: 先还原, 否则在最大化状态下 set_size 不生效。
         let _ = window.unmaximize();
-        let (width, height) = state.mini_size();
-        let (x, y) = state.mini_position();
+        let (mut width, mut height) = state.mini_size();
+        let (mut x, mut y) = state.mini_position();
+        if is_polluted_fullscreen_mini(width, height, x, y, &monitors) {
+            width = InitialGeometry::MINI_WIDTH;
+            height = InitialGeometry::MINI_HEIGHT;
+            x = state.x;
+            y = state.y;
+            state.mini_width = None;
+            state.mini_height = None;
+            state.mini_x = None;
+            state.mini_y = None;
+        }
         let (size, position) = sanitize_geometry(width, height, x, y, &monitors, min_size);
         let _ = window.set_size(size);
         match position {
@@ -293,11 +309,19 @@ pub fn toggle_mini_mode(app: tauri::AppHandle) -> Result<WindowMode, String> {
     }
 
     // 3) 收尾: 把系统在 set_size 时做的尺寸修正(最小尺寸约束、显示器上限裁剪)
-    //    记下来, 而不是残留我们请求的值。
+    //    记下来, 而不是残留我们请求的值。同时保留并刷新过渡静默窗，拦截切换返回后才
+    //    投递到事件队列的晚到 Moved/Resized 事件。
     if let Some(final_state) = capture(&window, Some(state)) {
         state = final_state;
     }
-    write_state(&app, state)?;
+    if let Some(store) = app.try_state::<Mutex<WindowStateStore>>() {
+        if let Ok(mut guard) = store.inner().lock() {
+            guard.begin_mode_transition();
+            guard.save(state);
+        }
+    } else {
+        write_state(&app, state)?;
+    }
 
     // 4) 重新施加整窗透明度。
     //    上面的 set_always_on_top 会让 tao 通过 `WindowState::set_window_flags`

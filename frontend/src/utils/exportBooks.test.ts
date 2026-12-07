@@ -3,10 +3,13 @@ import {
   buildFromCurrentProgressRange,
   calcExportProgressPercent,
   estimateBookChapterSelection,
+  formatExportCompletionMessage,
   formatExportSummary,
   isValidChapterRange,
+  normalizePickedExportFolder,
   parseChapterRangeSegments,
   pruneChapterRanges,
+  resolveExportProgressHint,
   selectVisibleOrAllBooks,
   toggleBookSelection,
   validateExportRanges,
@@ -172,5 +175,41 @@ describe('validateExportRanges & selection helpers', () => {
         chapterTotal: 0,
       }),
     ).toBe(100)
+  })
+})
+
+describe('normalizePickedExportFolder & resolveExportProgressHint', () => {
+  it('正确归一化单选/数组/取消/空白目录路径', () => {
+    expect(normalizePickedExportFolder('C:\\Exports\\Books')).toBe('C:\\Exports\\Books')
+    expect(normalizePickedExportFolder('  D:/Books  ')).toBe('D:/Books')
+    expect(normalizePickedExportFolder(['E:/Out', 'E:/Other'])).toBe('E:/Out')
+    expect(normalizePickedExportFolder(null)).toBeNull()
+    expect(normalizePickedExportFolder(undefined)).toBeNull()
+    expect(normalizePickedExportFolder([])).toBeNull()
+    expect(normalizePickedExportFolder('   ')).toBeNull()
+  })
+
+  it('区分启动中、目录解析、正文抓取、写出、失败章节计数及取消态提示', () => {
+    expect(resolveExportProgressHint({ chapterTotal: 0, chapterTitle: '' })).toBe('正在启动导出任务…')
+    expect(resolveExportProgressHint({ chapterTotal: 0, chapterTitle: '', stage: 'toc' })).toBe('正在解析书籍目录…')
+    expect(resolveExportProgressHint({ chapterTotal: 582, chapterTitle: '', stage: 'content' })).toBe('正在抓取章节正文…')
+    expect(resolveExportProgressHint({ chapterTotal: 582, chapterTitle: '', stage: 'writing', failedChapters: 2 })).toBe('正在写入导出文件…（2 章失败）')
+    expect(resolveExportProgressHint({ chapterTotal: 582, chapterTitle: '第1章 开场', failedChapters: 1 })).toBe('第1章 开场（1 章失败）')
+    expect(resolveExportProgressHint({ chapterTotal: 582, chapterTitle: '第1章 开场', cancelling: true })).toBe('正在取消导出…')
+  })
+
+  it('正确格式化导出终态反馈（全绿、部分章失败、整书失败、已取消）', () => {
+    expect(formatExportCompletionMessage({ succeeded: 1, failed: 0, folder: 'D:/Out' }))
+      .toEqual({ text: '已导出 1 本到: D:/Out', type: 'success' })
+    expect(formatExportCompletionMessage({ succeeded: 1, failed: 0, failedChapters: 3, folder: 'D:/Out' }))
+      .toEqual({ text: '已导出 1 本到: D:/Out（3 章抓取失败已留空）', type: 'warning' })
+    expect(formatExportCompletionMessage({ succeeded: 0, failed: 1 }))
+      .toEqual({ text: '成功 0 本，失败 1 本', type: 'error' })
+    expect(formatExportCompletionMessage({ succeeded: 1, failed: 1 }))
+      .toEqual({ text: '成功 1 本，失败 1 本', type: 'warning' })
+    expect(formatExportCompletionMessage({ succeeded: 0, failed: 0, cancelled: true }))
+      .toEqual({ text: '已取消导出', type: 'warning' })
+    expect(formatExportCompletionMessage({ succeeded: 2, failed: 0, cancelled: true }))
+      .toEqual({ text: '已取消导出（已完成 2 本）', type: 'warning' })
   })
 })

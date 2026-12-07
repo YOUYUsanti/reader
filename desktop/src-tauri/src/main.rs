@@ -264,7 +264,7 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     // Load the embedded frontend assets in both debug and release. The old
     // debug path pointed at a Vite dev server (localhost:5173) that isn't
     // running in a plain `cargo build`, which showed ERR_CONNECTION_REFUSED.
-    let store = WindowStateStore::new(paths.window_state.clone());
+    let mut store = WindowStateStore::new(paths.window_state.clone());
     let saved_state = store.load();
     // 迷你模式下窗口下限更小(控件只有上一章/下一章/目录, 不需要完整布局宽度)。
     let initial_mini = saved_state.map(|s| s.mini_mode).unwrap_or(false);
@@ -351,6 +351,17 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     // 完成 —— 早先窗口是可见的, 于是"先按默认尺寸弹出、再跳成保存的尺寸/整屏"
     // 成了启动白闪的第二段。
     let geometry = InitialGeometry::resolve(&window, saved_state);
+    if let Some(mut healed) = saved_state.filter(|s| s.mini_mode && !geometry.mini_mode) {
+        // 存量状态被整屏污染的 mini_mode 已在解析阶段自愈回常规模式：同步修正最小尺寸并落盘清理脏槽。
+        healed.mini_mode = false;
+        healed.mini_width = None;
+        healed.mini_height = None;
+        healed.mini_x = None;
+        healed.mini_y = None;
+        store.save(healed);
+        let (norm_w, norm_h) = InitialGeometry::min_size_for(false);
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(norm_w, norm_h)));
+    }
     let _ = window.set_size(geometry.size);
     match geometry.position {
         Some(position) => {

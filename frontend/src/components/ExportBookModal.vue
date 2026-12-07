@@ -11,7 +11,7 @@
               <p class="eyebrow">本地备份</p>
               <h2 id="export-title">导出书籍</h2>
             </div>
-            <button v-if="!exporting" class="icon-btn" aria-label="关闭导出" @click="close">
+            <button v-if="!exporting && !pickingFolder" class="icon-btn" aria-label="关闭导出" @click="close">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M18 6 6 18M6 6l12 12" />
               </svg>
@@ -132,7 +132,7 @@
             </div>
             <div class="progress-meta">
               <span v-if="chapterTotal > 0">{{ doneCount }}/{{ chapterTotal }} 章</span>
-              <span v-if="chapterTitle">{{ chapterTitle }}</span>
+              <span>{{ progressHint }}</span>
             </div>
             <div v-if="doneItems.length" class="result-list">
               <div v-for="(item, idx) in doneItems" :key="`${item.path}-${idx}`" class="done-item">
@@ -150,13 +150,17 @@
 
           <footer class="modal-foot">
             <template v-if="!exporting">
-              <span class="foot-summary">{{ exportSummary }}</span>
-              <button class="ghost-btn" @click="close">关闭</button>
-              <button class="primary-btn" :disabled="!canExport" @click="startExport">开始导出</button>
+              <span class="foot-summary">{{ pickingFolder ? '请在系统弹窗中选择导出目录…' : exportSummary }}</span>
+              <button class="ghost-btn" :disabled="pickingFolder" @click="close">关闭</button>
+              <button class="primary-btn" :disabled="!canExport || pickingFolder" @click="startExport">
+                {{ pickingFolder ? '选择目录中…' : '开始导出' }}
+              </button>
             </template>
             <template v-else>
               <span class="foot-summary">{{ doneItems.length + failedItems.length }}/{{ exportBookTotal }} 本完成</span>
-              <button class="ghost-btn danger" @click="cancelExport">取消导出</button>
+              <button class="ghost-btn danger" :disabled="cancelling" @click="cancelExport">
+                {{ cancelling ? '取消中…' : '取消导出' }}
+              </button>
             </template>
           </footer>
         </section>
@@ -167,18 +171,25 @@
 
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useAppStore } from '../stores/app'
-import { openSse, type SseLike } from '../api/sse'
+import { toError } from '../api/invoke'
+import { newSseTaskId, openSse, type SseLike } from '../api/sse'
+import { isTauriRuntime } from '../api/transport'
 import { filterShelfBooks, normalizeShelfKeyword } from '../utils/bookshelfFilter'
 import {
   buildFromCurrentProgressRange,
   calcExportProgressPercent,
+  formatExportCompletionMessage,
   formatExportSummary,
+  normalizePickedExportFolder,
   pruneChapterRanges,
+  resolveExportProgressHint,
   selectVisibleOrAllBooks,
   toggleBookSelection,
   validateExportRanges,
+  type ExportProgressStage,
 } from '../utils/exportBooks'
 import type { Book } from '../types'
 
@@ -197,15 +208,22 @@ const selectedUrls = ref<Set<string>>(new Set())
 const chapterRanges = reactive<Record<string, string>>({})
 const format = ref<'txt' | 'epub'>('txt')
 const runtimeError = ref('')
+const pickingFolder = ref(false)
+const cancelling = ref(false)
 const exporting = ref(false)
 const currentBookName = ref('')
 const doneCount = ref(0)
 const chapterTotal = ref(0)
 const exportBookTotal = ref(0)
 const chapterTitle = ref('')
-const doneItems = ref<{ name: string; path: string }[]>([])
+const progressStage = ref<ExportProgressStage>('')
+const failedChapterCount = ref(0)
+const doneItems = ref<{ name: string; path: string; failedChapters?: number }[]>([])
 const failedItems = ref<{ name: string; error: string }[]>([])
 let stream: SseLike | null = null
+let activeTaskId: string | null = null
+let cancelTimer: ReturnType<typeof setTimeout> | null = null
+let disposed = false
 
 const selectedBooks = computed(() => books.value.filter((book) => selectedUrls.value.has(book.bookUrl)))
 const rangeValidation = computed(() => validateExportRanges(selectedBooks.value, chapterRanges))
@@ -221,19 +239,38 @@ const overallPercent = computed(() => calcExportProgressPercent({
   doneChapterCount: doneCount.value,
   chapterTotal: chapterTotal.value,
 }))
+const progressHint = computed(() => resolveExportProgressHint({
+  chapterTotal: chapterTotal.value,
+  chapterTitle: chapterTitle.value,
+  stage: progressStage.value,
+  failedChapters: failedChapterCount.value,
+  cancelling: cancelling.value,
+}))
+
+function clearCancelTimer() {
+  if (cancelTimer !== null) {
+    clearTimeout(cancelTimer)
+    cancelTimer = null
+  }
+}
 
 function closeStream() {
+  clearCancelTimer()
   stream?.close()
   stream = null
+  activeTaskId = null
 }
 
 function resetBookProgress() {
   chapterTotal.value = 0
   doneCount.value = 0
   chapterTitle.value = ''
+  progressStage.value = ''
+  failedChapterCount.value = 0
 }
 
 function syncPreset() {
+  if (exporting.value || pickingFolder.value) return
   searchKeyword.value = ''
   runtimeError.value = ''
   selectedUrls.value = new Set(
@@ -268,31 +305,79 @@ function useCurrentProgress() {
 }
 
 function close() {
-  if (exporting.value) return
+  if (exporting.value || pickingFolder.value) return
   emit('update:modelValue', false)
 }
 
-function startExport() {
-  if (!rangeValidation.value.valid) return
+async function startExport() {
+  if (pickingFolder.value || exporting.value || !rangeValidation.value.valid) return
+  const booksToExport = [...selectedBooks.value]
+  if (booksToExport.length === 0) return
+  const rangesToExport = { ...rangeValidation.value.ranges }
+  const selectedFormat = format.value
+
   runtimeError.value = ''
+  if (!isTauriRuntime()) {
+    const msg = '仅桌面端支持导出书籍到本地目录'
+    runtimeError.value = msg
+    appStore.showToast(msg, 'error')
+    return
+  }
+
+  let folder: string | null = null
+  pickingFolder.value = true
+  try {
+    // 走 Rust 独立有主非阻塞命令：显式绑定主窗句柄 + 选框期间临时解除置顶并在退出时恢复。
+    const selected = await invoke<string | null>('pick_export_folder')
+    folder = normalizePickedExportFolder(selected)
+  } catch (err: unknown) {
+    const msg = toError(err, '打开目录选择器失败').message
+    runtimeError.value = msg
+    appStore.showToast(msg, 'error')
+    return
+  } finally {
+    pickingFolder.value = false
+  }
+  if (!folder || disposed || !props.modelValue) {
+    return
+  }
+
   doneItems.value = []
   failedItems.value = []
   resetBookProgress()
-  currentBookName.value = selectedBooks.value[0]?.name ?? ''
-  exportBookTotal.value = selectedBooks.value.length
+  currentBookName.value = booksToExport[0]?.name ?? ''
+  exportBookTotal.value = booksToExport.length
+  cancelling.value = false
   exporting.value = true
   closeStream()
-  stream = openSse('export_books_sse', {
-    books: selectedBooks.value,
-    format: format.value,
-    chapterRanges: rangeValidation.value.ranges,
-  })
-  stream.onmessage = (event) => {
+  const taskId = newSseTaskId('export')
+  activeTaskId = taskId
+  const activeStream = openSse(
+    'export_books_sse',
+    {
+      books: booksToExport,
+      format: selectedFormat,
+      chapterRanges: rangesToExport,
+      folder,
+      taskId,
+    },
+    {
+      cancel: {
+        command: 'cancel_export_books',
+        taskId,
+      },
+    },
+  )
+  stream = activeStream
+  activeStream.onmessage = (event) => {
+    if (stream !== activeStream) return
     const payload = event.data as {
       event?: string
       bookName?: string
       done?: number
       total?: number
+      stage?: ExportProgressStage
+      failedChapters?: number
       chapterTitle?: string
       path?: string
       error?: string
@@ -301,43 +386,76 @@ function startExport() {
       currentBookName.value = payload.bookName ?? currentBookName.value
       doneCount.value = payload.done ?? doneCount.value
       chapterTotal.value = payload.total ?? chapterTotal.value
+      progressStage.value = payload.stage ?? progressStage.value
+      failedChapterCount.value = payload.failedChapters ?? failedChapterCount.value
       chapterTitle.value = payload.chapterTitle ?? ''
     } else if (payload.event === 'book_done') {
-      doneItems.value.push({ name: payload.bookName ?? '', path: payload.path ?? '' })
+      doneItems.value.push({
+        name: payload.bookName ?? '',
+        path: payload.path ?? '',
+        failedChapters: payload.failedChapters,
+      })
       resetBookProgress()
     } else if (payload.event === 'book_failed') {
       failedItems.value.push({ name: payload.bookName ?? '', error: payload.error ?? '导出失败' })
       resetBookProgress()
     }
   }
-  stream.addEventListener('end', (event) => {
-    const payload = event.data as { succeeded?: number; failed?: number; folder?: string; cancelled?: boolean }
-    exporting.value = false
-    closeStream()
-    if (payload.cancelled) {
-      appStore.showToast('已取消导出', 'warning')
-      return
+  activeStream.addEventListener('end', (event) => {
+    if (stream !== activeStream) return
+    const payload = event.data as {
+      succeeded?: number
+      failed?: number
+      failedChapters?: number
+      folder?: string
+      cancelled?: boolean
     }
-    const ok = payload.succeeded ?? 0
-    const fail = payload.failed ?? 0
-    if (fail === 0) appStore.showToast(`已导出 ${ok} 本到: ${payload.folder ?? ''}`, 'success')
-    else appStore.showToast(`成功 ${ok} 本, 失败 ${fail} 本`, 'warning')
-  })
-  stream.onerror = (event) => {
+    const firstFailure = failedItems.value[0]
     exporting.value = false
+    cancelling.value = false
     closeStream()
-    const msg = typeof event === 'object' && event !== null
-      ? String((event as { data?: unknown }).data ?? '导出失败')
-      : '导出失败'
-    runtimeError.value = msg
-    appStore.showToast(msg, 'error')
+    if (!payload.cancelled && (payload.failed ?? 0) > 0 && firstFailure) {
+      runtimeError.value = `${firstFailure.name}：${firstFailure.error}`
+    }
+    const summary = formatExportCompletionMessage(payload)
+    appStore.showToast(summary.text, summary.type)
+  })
+  activeStream.onerror = (event) => {
+    if (stream !== activeStream) return
+    exporting.value = false
+    cancelling.value = false
+    closeStream()
+    const raw = typeof event === 'object' && event !== null
+      ? (event as { data?: unknown }).data
+      : event
+    const errMsg = typeof raw === 'object' && raw !== null && 'errorMsg' in raw
+      ? String((raw as { errorMsg?: unknown }).errorMsg ?? '导出失败')
+      : toError(raw, '导出失败').message
+    runtimeError.value = errMsg
+    appStore.showToast(errMsg, 'error')
   }
 }
 
-function cancelExport() {
-  closeStream()
-  exporting.value = false
-  appStore.showToast('已取消导出', 'warning')
+async function cancelExport() {
+  if (!stream || !activeTaskId || cancelling.value) return
+  const taskIdToCancel = activeTaskId
+  const targetStream = stream
+  cancelling.value = true
+  clearCancelTimer()
+  // 保持订阅与锁定直至后端发出该 taskId 的终态事件；超 6 秒仅给友好进度提示，绝不提前摘流或放行重入。
+  cancelTimer = setTimeout(() => {
+    if (stream !== targetStream || !cancelling.value) return
+    appStore.showToast('取消请求已发出，正在等待后台安全收尾…', 'warning')
+  }, 6000)
+  try {
+    await invoke('cancel_export_books', { req: { taskId: taskIdToCancel } })
+  } catch (err: unknown) {
+    if (stream !== targetStream) return
+    clearCancelTimer()
+    cancelling.value = false
+    const msg = toError(err, '发送取消请求失败').message
+    appStore.showToast(`取消未确认：${msg}`, 'error')
+  }
 }
 
 watch(() => props.modelValue, (visible) => {
@@ -347,6 +465,7 @@ watch(chapterRanges, () => {
   runtimeError.value = ''
 }, { deep: true })
 onUnmounted(() => {
+  disposed = true
   closeStream()
 })
 </script>

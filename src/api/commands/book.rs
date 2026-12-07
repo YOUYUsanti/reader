@@ -4051,7 +4051,7 @@ fn json_msg(msg: &str) -> Value {
     serde_json::json!({"event": "data", "msg": msg})
 }
 
-async fn resolve_book_source(
+pub(crate) async fn resolve_book_source(
     state: &AppState,
     user_ns: &str,
     book_source_url: Option<String>,
@@ -4660,7 +4660,7 @@ fn source_identity_url(value: &str) -> String {
 /// 前端会把书架记录原样回传，而 Legado 的书架/备份里 `tocUrl` 常是 `""`
 /// （Kotlin 侧 `var tocUrl: String = ""`，非空类型）。若把 `Some("")` 当成
 /// 有效值，调用链就会拿空 URL 去抓目录，既不回落也不报可读错误。
-fn normalized_url_arg(value: Option<&str>) -> Option<String> {
+pub(crate) fn normalized_url_arg(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
