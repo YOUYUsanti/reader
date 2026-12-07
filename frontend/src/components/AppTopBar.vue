@@ -18,11 +18,12 @@
           @submit.prevent="handleSearch"
         >
           <input
+            ref="searchInputRef"
             v-model="searchValue"
             type="text"
-            placeholder="搜索书籍..."
+            :placeholder="newTabPrompt ? '输入新书名，回车新开并发搜索标签...' : '搜索书籍（回车可新开标签）...'"
             @focus="searchFocused = true"
-            @blur="searchFocused = false"
+            @blur="handleSearchBlur"
           />
           <button v-if="searchValue" class="search-clear" type="button" @click="clearSearch">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -95,20 +96,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useExploreStore } from '../stores/explore'
+import { useSearchTabsStore } from '../stores/searchTabs'
 
 const router = useRouter()
 const route = useRoute()
 const appStore = useAppStore()
 const shelfStore = useBookshelfStore()
 const exploreStore = useExploreStore()
+const searchTabsStore = useSearchTabsStore()
 
+const searchInputRef = ref<HTMLInputElement | null>(null)
 const searchFocused = ref(false)
 const searchValue = ref('')
+const newTabPrompt = ref(false)
 
 const theme = computed(() => appStore.theme)
 const hasVersionUpdateReminder = computed(() => appStore.hasVersionUpdateReminder)
@@ -125,8 +130,34 @@ const showGlobalSearch = computed(() => {
 })
 const canSearch = computed(() => searchValue.value.trim().length > 0)
 
+watch(
+  () => searchTabsStore.activeTab?.key,
+  (nextKey) => {
+    if (searchFocused.value) return
+    if (typeof nextKey === 'string' && nextKey) {
+      searchValue.value = nextKey
+    }
+  },
+)
+
+watch(
+  () => searchTabsStore.requestNewTabFocusToken,
+  () => {
+    searchValue.value = ''
+    newTabPrompt.value = true
+    nextTick(() => {
+      searchInputRef.value?.focus()
+    })
+  },
+)
+
+function handleSearchBlur() {
+  searchFocused.value = false
+  newTabPrompt.value = false
+}
+
 function goHome() {
-  shelfStore.clearSearch()
+  searchTabsStore.hideSearchView()
   router.replace('/')
 }
 
@@ -134,10 +165,15 @@ function handleSearch() {
   const value = searchValue.value.trim()
   if (!value) return
 
-  shelfStore.startSearch(value, {
-    scope: 'all',
-    sourceUrl: route.path === '/explore' ? exploreStore.activeSourceUrl : '',
-  })
+  newTabPrompt.value = false
+  searchTabsStore.openSearchTab(
+    value,
+    {
+      scope: 'all',
+      sourceUrl: route.path === '/explore' ? exploreStore.activeSourceUrl : '',
+    },
+    shelfStore.books,
+  )
 
   if (route.path !== '/') {
     router.push('/')
@@ -146,7 +182,9 @@ function handleSearch() {
 
 function clearSearch() {
   searchValue.value = ''
-  shelfStore.clearSearch()
+  nextTick(() => {
+    searchInputRef.value?.focus()
+  })
 }
 
 function toggleTheme() {

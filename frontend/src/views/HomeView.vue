@@ -2,8 +2,8 @@
   <div class="home-view">
     <!-- Search Mode -->
     <SearchResults
-      v-if="shelfStore.isSearchMode"
-      @back="shelfStore.clearSearch()"
+      v-if="searchTabsStore.isViewOpen && searchTabsStore.hasTabs"
+      @back="searchTabsStore.hideSearchView()"
     />
 
     <!-- Normal Bookshelf View -->
@@ -31,6 +31,20 @@
               <span class="shelf-btn-label">取消全选</span>
             </button>
           </template>
+          <button
+            v-if="!shelfStore.editMode && searchTabsStore.hasTabs"
+            class="shelf-btn resume-search-btn"
+            type="button"
+            title="回到并发搜索标签页"
+            @click="searchTabsStore.showSearchView()"
+          >
+            <span v-if="searchTabsStore.runningCount > 0" class="resume-dot" aria-hidden="true"></span>
+            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <span class="shelf-btn-label">搜索标签 ({{ searchTabsStore.tabs.length }})</span>
+          </button>
           <button
             class="shelf-btn"
             type="button"
@@ -468,6 +482,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
+import { useSearchTabsStore } from '../stores/searchTabs'
 import {
   importLocalBookFolder,
   uploadEpubBook,
@@ -494,6 +509,7 @@ const router = useRouter()
 const shelfStore = useBookshelfStore()
 const readerStore = useReaderStore()
 const appStore = useAppStore()
+const searchTabsStore = useSearchTabsStore()
 
 const showDetail = ref(false)
 /** 书架搜索关键词: 只在已加载的书里筛, 不发起网络搜索。 */
@@ -1738,6 +1754,31 @@ onBeforeUnmount(() => {
 @keyframes shelf-spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+.resume-search-btn {
+  color: var(--color-primary-soft-text);
+  background: var(--color-primary-soft-bg);
+  border-color: var(--color-primary-border);
+}
+
+.resume-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  animation: shelf-pulse 1.2s infinite ease-in-out;
+}
+
+@keyframes shelf-pulse {
+  0%, 80%, 100% {
+    transform: scale(0.65);
+    opacity: 0.5;
+  }
+  40% {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 
 .group-tabs {

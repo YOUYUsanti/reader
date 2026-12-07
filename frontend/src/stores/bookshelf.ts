@@ -28,6 +28,7 @@ import { clearRecentReadBooks, getRecentReadBookKey, loadRecentReadBooks, remove
 import { getSearchSessionCache } from '../utils/searchSessionCache'
 import { getSourceCandidateCache, sourceCandidateBookKey } from '../utils/sourceCandidateCache'
 import { clearReadHistory } from '../utils/readHistory'
+import { useSearchTabsStore } from './searchTabs'
 
 /** 书架排序方式的存储键。与 Legado 的 `bookshelfSort` 偏好同名同义。 */
 const BOOK_SORT_KEY = 'bookshelf-sort'
@@ -375,47 +376,62 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     }
   }
 
-  // ─── Search ───
-  const searchResults = ref<SearchBook[]>([])
-  const isSearching = ref(false)
-  const searchKey = ref('')
-  const searchScope = ref<'all' | 'group' | 'source'>('all')
-  const searchGroup = ref('')
-  const searchSourceUrl = ref('')
+  // ─── Search (delegated to multi-tab searchTabs store) ───
+  const searchTabsStore = useSearchTabsStore()
+
+  const searchResults = computed<SearchBook[]>({
+    get: () => searchTabsStore.activeTab?.results ?? [],
+    set: (val) => {
+      if (searchTabsStore.activeTab) searchTabsStore.activeTab.results = val
+    },
+  })
+  const isSearching = computed<boolean>({
+    get: () => searchTabsStore.activeTab?.isSearching ?? false,
+    set: (val) => {
+      if (searchTabsStore.activeTab) searchTabsStore.activeTab.isSearching = val
+    },
+  })
+  const searchKey = computed(() => searchTabsStore.activeTab?.key ?? '')
+  const searchScope = computed<'all' | 'group' | 'source'>({
+    get: () => searchTabsStore.activeTab?.scope ?? 'all',
+    set: (val) => {
+      if (searchTabsStore.activeTab) searchTabsStore.activeTab.scope = val
+    },
+  })
+  const searchGroup = computed({
+    get: () => searchTabsStore.activeTab?.group ?? '',
+    set: (val) => {
+      if (searchTabsStore.activeTab) searchTabsStore.activeTab.group = val
+    },
+  })
+  const searchSourceUrl = computed({
+    get: () => searchTabsStore.activeTab?.sourceUrl ?? '',
+    set: (val) => {
+      if (searchTabsStore.activeTab) searchTabsStore.activeTab.sourceUrl = val
+    },
+  })
 
   function startSearch(key: string, options: {
     scope?: 'all' | 'group' | 'source'
     group?: string
     sourceUrl?: string
+    inCurrentTab?: boolean
   } = {}) {
     const nextKey = key.trim()
     if (!nextKey) {
       clearSearch()
       return
     }
-
-    searchScope.value = options.scope || 'all'
-    searchGroup.value = options.group || ''
-    searchSourceUrl.value = options.sourceUrl || ''
-    searchKey.value = nextKey
+    searchTabsStore.openSearchTab(nextKey, options, books.value)
   }
 
-  /** 结束这次搜索（返回书架 / 顶栏清空搜索）。
-   *
-   *  同时清掉搜索结果缓存：离开搜索页就代表这轮搜索结束，下次再搜同一个词
-   *  应当拿最新结果，而不是先看到一份过期列表。
-   *  注意「进阅读页」不走这里 —— 那是临时离开，缓存要留着。 */
+  /** 结束全部搜索标签并清掉搜索结果缓存，返回书架。 */
   function clearSearch() {
-    searchResults.value = []
-    searchKey.value = ''
-    isSearching.value = false
-    searchScope.value = 'all'
-    searchGroup.value = ''
-    searchSourceUrl.value = ''
+    searchTabsStore.closeAllTabs(books.value)
     getSearchSessionCache().clear()
   }
 
-  const isSearchMode = computed(() => searchKey.value.length > 0)
+  const isSearchMode = computed(() => searchTabsStore.isViewOpen && searchTabsStore.hasTabs)
 
   // ─── Edit mode and Selection ───
   const editMode = ref(false)

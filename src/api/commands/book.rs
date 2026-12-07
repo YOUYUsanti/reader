@@ -34,6 +34,29 @@ const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 16;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const DELETE_LOCAL_FILE_CONCURRENCY: usize = 8;
 const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 跨多个并行搜索标签共享的全局并发上限，防止 4~6 个标签同时跑满 24 并发导致资源耗尽。
+const GLOBAL_SEARCH_MAX_CONCURRENCY: usize = 40;
+/// 单个书源站点同时允许的最大搜索并发数，防止多标签同时打爆同一书源触发 429/风控。
+const PER_SOURCE_SEARCH_MAX_CONCURRENCY: usize = 2;
+
+static GLOBAL_SEARCH_SEMAPHORE: Lazy<Arc<tokio::sync::Semaphore>> =
+    Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(GLOBAL_SEARCH_MAX_CONCURRENCY)));
+
+static PER_SOURCE_SEARCH_SEMAPHORES: Lazy<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn acquire_per_source_semaphore(source_url: &str) -> Arc<tokio::sync::Semaphore> {
+    let key = normalize_source_url(source_url);
+    let mut map = PER_SOURCE_SEARCH_SEMAPHORES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.len() > 2048 {
+        map.retain(|_, sem| Arc::strong_count(sem) > 1);
+    }
+    map.entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_SOURCE_SEARCH_MAX_CONCURRENCY)))
+        .clone()
+}
 /// 达到候选软上限后停止派发新的书源，已派发书源的结果完整返回。
 /// `lastIndex` 始终停在完整书源边界，客户端通过 `hasMore` 继续扫描。
 const AVAILABLE_SOURCE_SSE_SCAN_SOFT_LIMIT: usize = 60;
@@ -342,6 +365,10 @@ impl SearchCancellationGuard {
 
     fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
     }
 }
 
@@ -3294,7 +3321,16 @@ pub async fn search_book_multi_sse(
                 let k = key.clone();
                 let cur_idx = idx;
                 let user_ns_value = user_ns;
+                let cancel_flag = cancel_guard.flag();
+                let source_sem = acquire_per_source_semaphore(&source.book_source_url);
                 tasks.push(tokio::spawn(async move {
+                    // 固定加锁顺序：先全局并发总闸，再单书源信号量，杜绝死锁；
+                    // 放在单源 30s timeout 之前，排队等待不消耗单源超时。
+                    let _global_permit = GLOBAL_SEARCH_SEMAPHORE.clone().acquire_owned().await.ok();
+                    let _source_permit = source_sem.acquire_owned().await.ok();
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return (cur_idx, source.book_source_name, Ok(Vec::new()));
+                    }
                     let res = search_source_timeout_result(
                         tokio::time::timeout(
                             SEARCH_SOURCE_TIMEOUT,
@@ -5740,5 +5776,55 @@ mod tests {
             shelf.toc_url.as_deref(),
             Some("https://example.test/book/catalog")
         );
+    }
+
+    #[tokio::test]
+    async fn per_source_semaphore_caps_concurrency_and_releases_on_abort() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sem = acquire_per_source_semaphore("https://unit-test-cap.example.com/");
+        assert_eq!(sem.available_permits(), PER_SOURCE_SEARCH_MAX_CONCURRENCY);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..6 {
+            let s = sem.clone();
+            let a = active.clone();
+            let m = max_seen.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = s.acquire_owned().await.unwrap();
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                a.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+        assert!(max_seen.load(Ordering::SeqCst) <= PER_SOURCE_SEARCH_MAX_CONCURRENCY);
+        assert_eq!(sem.available_permits(), PER_SOURCE_SEARCH_MAX_CONCURRENCY);
+
+        // Verify aborting a waiting/holding task returns all permits.
+        let sem_abort = acquire_per_source_semaphore("https://unit-test-abort.example.com");
+        let mut abort_handles = Vec::new();
+        for _ in 0..4 {
+            let s = sem_abort.clone();
+            abort_handles.push(tokio::spawn(async move {
+                let _permit = s.acquire_owned().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for h in &abort_handles {
+            h.abort();
+        }
+        for h in abort_handles {
+            let _ = h.await;
+        }
+        assert_eq!(sem_abort.available_permits(), PER_SOURCE_SEARCH_MAX_CONCURRENCY);
     }
 }
