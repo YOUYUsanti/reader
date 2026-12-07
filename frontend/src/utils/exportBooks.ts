@@ -1,0 +1,247 @@
+/**
+ * 批量导出书籍弹窗的纯逻辑层。
+ *
+ * 与 Rust 后端 `src/api/commands/export.rs::parse_chapter_ranges` 保持一致的
+ * 1-based 章节范围语法与校验语义，彻底抽离出可单测的纯函数：
+ * - 章节范围解析、去重合并计数与防 NaN 底部摘要
+ * - 搜索筛选态与全局勾选集的解耦操作
+ * - 导出总进度百分比计算
+ */
+
+export interface ExportableBook {
+  bookUrl: string
+  name: string
+  durChapterIndex?: number
+}
+
+export interface ChapterRangeSegment {
+  /** 1-based 起始章号（>= 1）。 */
+  start: number
+  /** 1-based 结束章号（>= start）；为 null 表示开放到末尾（如 `10-`）。 */
+  end: number | null
+}
+
+export type ChapterRangeParseResult =
+  | { valid: true; segments: ChapterRangeSegment[] }
+  | { valid: false; error: string }
+
+export type BookChapterEstimate =
+  | { kind: 'all' }
+  | { kind: 'exact'; count: number }
+  | { kind: 'open'; openStart: number }
+  | { kind: 'invalid' }
+
+export type ExportRangesValidation =
+  | { valid: true; ranges: Record<string, string> }
+  | { valid: false; error: string }
+
+const RANGE_PART_RE = /^(\d+)(?:[-~](\d*))?$/
+const RANGE_SPLIT_RE = /[,，\s]+/
+
+/** 解析单本书的 1-based 章节范围表达式（留空表示全部章节）。 */
+export function parseChapterRangeSegments(raw: string): ChapterRangeParseResult {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { valid: true, segments: [] }
+  }
+
+  const parts = trimmed.split(RANGE_SPLIT_RE).filter(Boolean)
+  const segments: ChapterRangeSegment[] = []
+
+  for (const part of parts) {
+    const match = RANGE_PART_RE.exec(part)
+    if (!match) {
+      return { valid: false, error: '章节范围格式不正确，请使用如 1-50,80' }
+    }
+    const start = Number(match[1])
+    if (!Number.isSafeInteger(start) || start < 1) {
+      return { valid: false, error: '章节序号需从 1 开始' }
+    }
+
+    const hasSeparator = part.includes('-') || part.includes('~')
+    if (!hasSeparator) {
+      segments.push({ start, end: start })
+      continue
+    }
+
+    const endRaw = match[2] ?? ''
+    if (!endRaw) {
+      segments.push({ start, end: null })
+      continue
+    }
+
+    const end = Number(endRaw)
+    if (!Number.isSafeInteger(end) || end < 1) {
+      return { valid: false, error: '章节序号需从 1 开始' }
+    }
+    if (end < start) {
+      return { valid: false, error: `章节区间无效（${part}），起始章不能大于结束章` }
+    }
+    segments.push({ start, end })
+  }
+
+  return { valid: true, segments }
+}
+
+/** 校验单本书的章节范围是否合法（空串合法，表示导出全部章节）。 */
+export function isValidChapterRange(raw: string): boolean {
+  return parseChapterRangeSegments(raw).valid
+}
+
+/** 合并重叠/相邻的闭区间并返回唯一章节总数。 */
+function countMergedClosedSegments(segments: ReadonlyArray<{ start: number; end: number }>): number {
+  if (segments.length === 0) return 0
+  const sorted = [...segments].sort((a, b) => a.start - b.start || a.end - b.end)
+  let total = 0
+  let curStart = sorted[0]!.start
+  let curEnd = sorted[0]!.end
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    const seg = sorted[i]!
+    if (seg.start <= curEnd + 1) {
+      if (seg.end > curEnd) curEnd = seg.end
+    } else {
+      total += curEnd - curStart + 1
+      curStart = seg.start
+      curEnd = seg.end
+    }
+  }
+  total += curEnd - curStart + 1
+  return total
+}
+
+/**
+ * 估算单本书按当前表达式选中的章节类型与数量。
+ *
+ * 与旧版 `countSelectedChapters()` 返回 `'全部' | number` 导致 `Number('全部') => NaN`
+ * 不同，这里返回判别联合类型，上层汇总时绝不可能出现 `NaN`。
+ */
+export function estimateBookChapterSelection(raw: string): BookChapterEstimate {
+  const parsed = parseChapterRangeSegments(raw)
+  if (!parsed.valid) return { kind: 'invalid' }
+  if (parsed.segments.length === 0) return { kind: 'all' }
+
+  const openStarts: number[] = []
+  const closed: Array<{ start: number; end: number }> = []
+  for (const seg of parsed.segments) {
+    if (seg.end === null) openStarts.push(seg.start)
+    else closed.push({ start: seg.start, end: seg.end })
+  }
+
+  if (openStarts.length > 0) {
+    return { kind: 'open', openStart: Math.min(...openStarts) }
+  }
+  return { kind: 'exact', count: countMergedClosedSegments(closed) }
+}
+
+/** 校验全部已选书籍的章节范围，仅输出非空范围传给后端 `export_books_sse`。 */
+export function validateExportRanges(
+  selectedBooks: ReadonlyArray<ExportableBook>,
+  chapterRanges: Readonly<Record<string, string>>,
+): ExportRangesValidation {
+  const ranges: Record<string, string> = {}
+  for (const book of selectedBooks) {
+    const value = (chapterRanges[book.bookUrl] || '').trim()
+    if (!value) continue
+    const parsed = parseChapterRangeSegments(value)
+    if (!parsed.valid) {
+      return { valid: false, error: parsed.error }
+    }
+    ranges[book.bookUrl] = value
+  }
+  return { valid: true, ranges }
+}
+
+/** 生成弹窗底部状态摘要（杜绝 `约 NaN 章`）。 */
+export function formatExportSummary(
+  selectedBooks: ReadonlyArray<ExportableBook>,
+  chapterRanges: Readonly<Record<string, string>>,
+): string {
+  const count = selectedBooks.length
+  if (count === 0) return '未选择书籍'
+
+  let allCount = 0
+  let openCount = 0
+  let exactBookCount = 0
+  let exactChapterSum = 0
+
+  for (const book of selectedBooks) {
+    const estimate = estimateBookChapterSelection(chapterRanges[book.bookUrl] || '')
+    if (estimate.kind === 'invalid') return '章节范围有误'
+    if (estimate.kind === 'all') {
+      allCount += 1
+    } else if (estimate.kind === 'open') {
+      openCount += 1
+    } else {
+      exactBookCount += 1
+      exactChapterSum += estimate.count
+    }
+  }
+
+  if (allCount === count) return `${count} 本书 · 全部章节`
+  if (exactBookCount === count) return `${count} 本书 · 约 ${exactChapterSum} 章`
+  if (openCount === count) return `${count} 本书 · 从指定章至末尾`
+  if (exactChapterSum > 0) return `${count} 本书 · 已指定 ${exactChapterSum} 章 + 其余全部`
+  return `${count} 本书 · 全部及剩余章节`
+}
+
+/** 生成「从当前进度起」的 1-based 开放范围表达式（如 `11-`）。 */
+export function buildFromCurrentProgressRange(book: ExportableBook): string {
+  return `${Math.max(1, (book.durChapterIndex ?? 0) + 1)}-`
+}
+
+/** 切换单本书的勾选状态，返回新的 Set（不原地修改入参）。 */
+export function toggleBookSelection(selectedUrls: ReadonlySet<string>, bookUrl: string): Set<string> {
+  const next = new Set(selectedUrls)
+  if (next.has(bookUrl)) next.delete(bookUrl)
+  else next.add(bookUrl)
+  return next
+}
+
+/**
+ * 全选或全选当前搜索匹配项：
+ * - 无搜索词：全选书架全部书籍；
+ * - 有搜索词：将当前可见匹配项并入已选集合，不丢失被筛选隐藏的已选书籍。
+ */
+export function selectVisibleOrAllBooks(
+  selectedUrls: ReadonlySet<string>,
+  allBooks: ReadonlyArray<ExportableBook>,
+  visibleBooks: ReadonlyArray<ExportableBook>,
+  hasSearchQuery: boolean,
+): Set<string> {
+  if (!hasSearchQuery) {
+    return new Set(allBooks.map((book) => book.bookUrl))
+  }
+  const next = new Set(selectedUrls)
+  for (const book of visibleBooks) {
+    next.add(book.bookUrl)
+  }
+  return next
+}
+
+/** 清理已不在勾选集中的章节范围键。 */
+export function pruneChapterRanges(
+  chapterRanges: Record<string, string>,
+  selectedUrls: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(chapterRanges)) {
+    if (!selectedUrls.has(key)) {
+      delete chapterRanges[key]
+    }
+  }
+}
+
+/** 计算导出弹窗整体进度百分比（0..100）。 */
+export function calcExportProgressPercent(params: {
+  exportBookTotal: number
+  selectedBookCount: number
+  finishedBookCount: number
+  doneChapterCount: number
+  chapterTotal: number
+}): number {
+  const total = params.exportBookTotal || params.selectedBookCount || 1
+  const chapterPart = params.chapterTotal > 0
+    ? Math.min(1, Math.max(0, params.doneChapterCount / params.chapterTotal))
+    : 0
+  return Math.min(100, Math.max(0, Math.round(((params.finishedBookCount + chapterPart) / total) * 100)))
+}

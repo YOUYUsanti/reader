@@ -24,9 +24,41 @@
                 <span>书架</span>
                 <strong>{{ selectedBooks.length }}/{{ books.length }}</strong>
               </div>
+              <div class="pane-search-wrap">
+                <div class="book-search">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" />
+                  </svg>
+                  <input
+                    v-model="searchKeyword"
+                    type="text"
+                    class="book-search-input"
+                    placeholder="搜索书名、作者等"
+                    aria-label="搜索待导出书籍"
+                    spellcheck="false"
+                    autocomplete="off"
+                    @keydown.esc.stop="searchKeyword = ''"
+                  />
+                  <button
+                    v-if="searchKeyword"
+                    type="button"
+                    class="book-search-clear"
+                    aria-label="清除搜索"
+                    @click="searchKeyword = ''"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                      <path d="M6 6l12 12M18 6 6 18" />
+                    </svg>
+                  </button>
+                </div>
+                <div v-if="hasSearchQuery" class="search-match-meta">
+                  <span>匹配 {{ visibleBooks.length }} 本</span>
+                </div>
+              </div>
               <div class="book-list">
                 <label
-                  v-for="book in books"
+                  v-for="book in visibleBooks"
                   :key="book.bookUrl"
                   class="book-item"
                   :class="{ selected: selectedUrls.has(book.bookUrl) }"
@@ -36,10 +68,18 @@
                   <span class="book-author">{{ book.author || '未知作者' }}</span>
                 </label>
                 <div v-if="books.length === 0" class="empty-hint">书架还没有书籍</div>
+                <div v-else-if="visibleBooks.length === 0" class="empty-hint search-empty">
+                  <span>没有匹配的书籍</span>
+                  <button type="button" class="link-btn" @click="searchKeyword = ''">清除搜索</button>
+                </div>
               </div>
               <div class="pane-actions">
-                <button type="button" @click="selectAll">全选</button>
-                <button type="button" :disabled="selectedBooks.length === 0" @click="clearSelection">清空</button>
+                <button type="button" :disabled="visibleBooks.length === 0" @click="selectVisibleOrAll">
+                  {{ hasSearchQuery ? '全选匹配项' : '全选' }}
+                </button>
+                <button type="button" :disabled="selectedBooks.length === 0" @click="clearSelection">
+                  {{ selectedBooks.length > 0 ? `清空已选 (${selectedBooks.length})` : '清空已选' }}
+                </button>
               </div>
             </aside>
 
@@ -95,13 +135,13 @@
               <span v-if="chapterTitle">{{ chapterTitle }}</span>
             </div>
             <div v-if="doneItems.length" class="result-list">
-              <div v-for="item in doneItems" :key="item.path" class="done-item">
+              <div v-for="(item, idx) in doneItems" :key="`${item.path}-${idx}`" class="done-item">
                 <strong>{{ item.name }}</strong>
                 <span>{{ item.path }}</span>
               </div>
             </div>
             <div v-if="failedItems.length" class="result-list failed">
-              <div v-for="item in failedItems" :key="item.name" class="done-item">
+              <div v-for="(item, idx) in failedItems" :key="`${item.name}-${idx}`" class="done-item">
                 <strong>{{ item.name }}</strong>
                 <span>{{ item.error }}</span>
               </div>
@@ -126,10 +166,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useAppStore } from '../stores/app'
 import { openSse, type SseLike } from '../api/sse'
+import { filterShelfBooks, normalizeShelfKeyword } from '../utils/bookshelfFilter'
+import {
+  buildFromCurrentProgressRange,
+  calcExportProgressPercent,
+  formatExportSummary,
+  pruneChapterRanges,
+  selectVisibleOrAllBooks,
+  toggleBookSelection,
+  validateExportRanges,
+} from '../utils/exportBooks'
 import type { Book } from '../types'
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -137,10 +187,16 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 const shelfStore = useBookshelfStore()
 const appStore = useAppStore()
 const books = computed<Book[]>(() => shelfStore.books)
+const searchKeyword = ref('')
+const normalizedKeyword = computed(() => normalizeShelfKeyword(searchKeyword.value))
+const hasSearchQuery = computed(() => normalizedKeyword.value.length > 0)
+const visibleBooks = computed<Book[]>(() => (
+  hasSearchQuery.value ? filterShelfBooks(books.value, normalizedKeyword.value) : books.value
+))
 const selectedUrls = ref<Set<string>>(new Set())
 const chapterRanges = reactive<Record<string, string>>({})
 const format = ref<'txt' | 'epub'>('txt')
-const rangeError = ref('')
+const runtimeError = ref('')
 const exporting = ref(false)
 const currentBookName = ref('')
 const doneCount = ref(0)
@@ -152,86 +208,63 @@ const failedItems = ref<{ name: string; error: string }[]>([])
 let stream: SseLike | null = null
 
 const selectedBooks = computed(() => books.value.filter((book) => selectedUrls.value.has(book.bookUrl)))
-const validRanges = computed(() => {
-  const result: Record<string, string> = {}
-  for (const book of selectedBooks.value) {
-    const value = (chapterRanges[book.bookUrl] || '').trim()
-    if (!value) continue
-    if (!isValidChapterRange(value)) return null
-    result[book.bookUrl] = value
-  }
-  return result
-})
-const canExport = computed(() => selectedBooks.value.length > 0 && validRanges.value !== null)
-const selectedChapterCount = computed(() => selectedBooks.value.reduce((sum, book) => (
-  sum + Number(countSelectedChapters((chapterRanges[book.bookUrl] || '').trim()) || 0)
-), 0))
-const exportSummary = computed(() => {
-  if (selectedBooks.value.length === 0) return '未选择书籍'
-  if (validRanges.value === null) return '章节范围有误'
-  return `${selectedBooks.value.length} 本书 · 约 ${selectedChapterCount.value} 章`
-})
-const overallPercent = computed(() => {
-  const total = exportBookTotal.value || selectedBooks.value.length || 1
-  const finished = doneItems.value.length + failedItems.value.length
-  const chapterPart = chapterTotal.value > 0 ? doneCount.value / chapterTotal.value : 0
-  return Math.min(100, Math.round(((finished + chapterPart) / total) * 100))
-})
+const rangeValidation = computed(() => validateExportRanges(selectedBooks.value, chapterRanges))
+const rangeError = computed(() => (
+  rangeValidation.value.valid ? runtimeError.value : rangeValidation.value.error
+))
+const canExport = computed(() => selectedBooks.value.length > 0 && rangeValidation.value.valid)
+const exportSummary = computed(() => formatExportSummary(selectedBooks.value, chapterRanges))
+const overallPercent = computed(() => calcExportProgressPercent({
+  exportBookTotal: exportBookTotal.value,
+  selectedBookCount: selectedBooks.value.length,
+  finishedBookCount: doneItems.value.length + failedItems.value.length,
+  doneChapterCount: doneCount.value,
+  chapterTotal: chapterTotal.value,
+}))
+
+function closeStream() {
+  stream?.close()
+  stream = null
+}
+
+function resetBookProgress() {
+  chapterTotal.value = 0
+  doneCount.value = 0
+  chapterTitle.value = ''
+}
 
 function syncPreset() {
+  searchKeyword.value = ''
+  runtimeError.value = ''
   selectedUrls.value = new Set(
     shelfStore.editMode && shelfStore.selectedBookUrls.size > 0 ? shelfStore.selectedBookUrls : [],
   )
-  for (const key of Object.keys(chapterRanges)) {
-    if (!selectedUrls.value.has(key)) delete chapterRanges[key]
-  }
+  pruneChapterRanges(chapterRanges, selectedUrls.value)
 }
 
 function toggle(url: string) {
-  const next = new Set(selectedUrls.value)
-  if (next.has(url)) {
-    next.delete(url)
-    delete chapterRanges[url]
-  } else {
-    next.add(url)
-  }
-  selectedUrls.value = next
+  selectedUrls.value = toggleBookSelection(selectedUrls.value, url)
+  if (!selectedUrls.value.has(url)) delete chapterRanges[url]
 }
 
-function selectAll() {
-  selectedUrls.value = new Set(books.value.map((book) => book.bookUrl))
+function selectVisibleOrAll() {
+  selectedUrls.value = selectVisibleOrAllBooks(
+    selectedUrls.value,
+    books.value,
+    visibleBooks.value,
+    hasSearchQuery.value,
+  )
 }
 
 function clearSelection() {
   selectedUrls.value = new Set()
-  for (const key of Object.keys(chapterRanges)) delete chapterRanges[key]
+  pruneChapterRanges(chapterRanges, selectedUrls.value)
 }
 
 function useCurrentProgress() {
   const book = selectedBooks.value[0]
   if (!book) return
-  chapterRanges[book.bookUrl] = `${Math.max(1, (book.durChapterIndex ?? 0) + 1)}-`
-}
-
-function isValidChapterRange(value: string) {
-  return value.split(/[,，\s]+/).filter(Boolean).every((part) => /^\d+([-~]\d*)?$/.test(part))
-}
-
-function countSelectedChapters(value: string) {
-  if (!value) return '全部'
-  let count = 0
-  let hasOpenRange = false
-  for (const part of value.split(/[,，\s]+/).filter(Boolean)) {
-    if (!/^\d+([-~]\d*)?$/.test(part)) continue
-    if (part.includes('-') || part.includes('~')) {
-      const [start, end] = part.split(/[-~]/) as [string, string | undefined]
-      if (!end) hasOpenRange = true
-      else count += Math.max(0, Number(end) - Number(start) + 1)
-    } else {
-      count += 1
-    }
-  }
-  return hasOpenRange && count === 0 ? '剩余全部' : count
+  chapterRanges[book.bookUrl] = buildFromCurrentProgressRange(book)
 }
 
 function close() {
@@ -240,21 +273,19 @@ function close() {
 }
 
 function startExport() {
-  const ranges = validRanges.value
-  if (!ranges) return
-  rangeError.value = ''
+  if (!rangeValidation.value.valid) return
+  runtimeError.value = ''
   doneItems.value = []
   failedItems.value = []
-  chapterTotal.value = 0
-  doneCount.value = 0
-  chapterTitle.value = ''
+  resetBookProgress()
   currentBookName.value = selectedBooks.value[0]?.name ?? ''
   exportBookTotal.value = selectedBooks.value.length
   exporting.value = true
+  closeStream()
   stream = openSse('export_books_sse', {
     books: selectedBooks.value,
     format: format.value,
-    chapterRanges: ranges,
+    chapterRanges: rangeValidation.value.ranges,
   })
   stream.onmessage = (event) => {
     const payload = event.data as {
@@ -273,20 +304,16 @@ function startExport() {
       chapterTitle.value = payload.chapterTitle ?? ''
     } else if (payload.event === 'book_done') {
       doneItems.value.push({ name: payload.bookName ?? '', path: payload.path ?? '' })
-      chapterTotal.value = 0
-      doneCount.value = 0
-      chapterTitle.value = ''
+      resetBookProgress()
     } else if (payload.event === 'book_failed') {
       failedItems.value.push({ name: payload.bookName ?? '', error: payload.error ?? '导出失败' })
-      chapterTotal.value = 0
-      chapterTitle.value = ''
+      resetBookProgress()
     }
   }
   stream.addEventListener('end', (event) => {
     const payload = event.data as { succeeded?: number; failed?: number; folder?: string; cancelled?: boolean }
     exporting.value = false
-    stream?.close()
-    stream = null
+    closeStream()
     if (payload.cancelled) {
       appStore.showToast('已取消导出', 'warning')
       return
@@ -298,19 +325,17 @@ function startExport() {
   })
   stream.onerror = (event) => {
     exporting.value = false
-    stream?.close()
-    stream = null
+    closeStream()
     const msg = typeof event === 'object' && event !== null
       ? String((event as { data?: unknown }).data ?? '导出失败')
       : '导出失败'
-    rangeError.value = msg
+    runtimeError.value = msg
     appStore.showToast(msg, 'error')
   }
 }
 
 function cancelExport() {
-  stream?.close()
-  stream = null
+  closeStream()
   exporting.value = false
   appStore.showToast('已取消导出', 'warning')
 }
@@ -319,8 +344,11 @@ watch(() => props.modelValue, (visible) => {
   if (visible) syncPreset()
 })
 watch(chapterRanges, () => {
-  rangeError.value = validRanges.value === null ? '章节范围格式不正确，请使用如 1-50,80' : ''
+  runtimeError.value = ''
 }, { deep: true })
+onUnmounted(() => {
+  closeStream()
+})
 </script>
 
 <style scoped>
@@ -337,8 +365,18 @@ watch(chapterRanges, () => {
 .layout { display: grid; grid-template-columns: minmax(240px,34%) minmax(0,1fr); min-height: 0; flex: 1; }
 .book-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--color-border); background: color-mix(in srgb, var(--color-bg-sunken) 58%, transparent); }
 .pane-head, .panel-head, .progress-title { display: flex; align-items: center; justify-content: space-between; }
-.pane-head { padding: 16px 18px 12px; font-size: 12px; color: var(--color-text-tertiary); }
+.pane-head { padding: 16px 18px 10px; font-size: 12px; color: var(--color-text-tertiary); }
 .pane-head strong { font-variant-numeric: tabular-nums; color: var(--color-text); }
+.pane-search-wrap { padding: 0 14px 10px; }
+.book-search { display: flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-elevated); color: var(--color-text-tertiary); transition: border-color .15s ease, color .15s ease; }
+.book-search:focus-within { border-color: var(--color-primary); color: var(--color-text-secondary); }
+.book-search > svg { width: 14px; height: 14px; flex-shrink: 0; }
+.book-search-input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 7px 0; font-size: 13px; color: var(--color-text); outline: none; }
+.book-search-input::placeholder { color: var(--color-text-tertiary); }
+.book-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex-shrink: 0; border: 0; border-radius: 50%; background: transparent; color: var(--color-text-tertiary); cursor: pointer; }
+.book-search-clear:hover { color: var(--color-text); }
+.book-search-clear svg { width: 11px; height: 11px; }
+.search-match-meta { margin-top: 6px; padding: 0 2px; font-size: 11px; color: var(--color-text-tertiary); font-variant-numeric: tabular-nums; }
 .book-list { flex: 1; overflow-y: auto; padding: 0 10px 10px 14px; }
 .book-item { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 8px 10px; border-radius: var(--radius-md); cursor: pointer; }
 .book-item:hover { background: var(--color-bg-elevated); }
@@ -351,6 +389,7 @@ watch(chapterRanges, () => {
 .pane-actions button:hover:not(:disabled) { border-color: var(--color-primary-border); color: var(--color-primary); }
 .pane-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .empty-hint, .chapter-empty { display: grid; place-items: center; min-height: 120px; color: var(--color-text-tertiary); }
+.search-empty { display: flex; flex-direction: column; justify-content: center; gap: 6px; font-size: 13px; }
 .settings-pane { min-height: 0; overflow-y: auto; padding: 18px; }
 .settings-panel { padding: 18px; border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-bg-elevated); box-shadow: 0 10px 28px rgba(27,34,40,.05); }
 .settings-panel.wide { margin-top: 14px; }

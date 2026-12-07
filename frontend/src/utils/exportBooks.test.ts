@@ -1,0 +1,176 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildFromCurrentProgressRange,
+  calcExportProgressPercent,
+  estimateBookChapterSelection,
+  formatExportSummary,
+  isValidChapterRange,
+  parseChapterRangeSegments,
+  pruneChapterRanges,
+  selectVisibleOrAllBooks,
+  toggleBookSelection,
+  validateExportRanges,
+} from './exportBooks'
+
+function book(name: string, extra: Partial<{ bookUrl: string; durChapterIndex: number }> = {}) {
+  return {
+    bookUrl: extra.bookUrl ?? `url:${name}`,
+    name,
+    durChapterIndex: extra.durChapterIndex,
+  }
+}
+
+describe('parseChapterRangeSegments & isValidChapterRange', () => {
+  it('留空或纯空白表示全部章节且合法', () => {
+    expect(parseChapterRangeSegments('')).toEqual({ valid: true, segments: [] })
+    expect(parseChapterRangeSegments('   ')).toEqual({ valid: true, segments: [] })
+    expect(isValidChapterRange('')).toBe(true)
+  })
+
+  it('支持单章、闭区间、开放区间、中文逗号和波浪号', () => {
+    expect(parseChapterRangeSegments('1-50, 80，100~120 130-')).toEqual({
+      valid: true,
+      segments: [
+        { start: 1, end: 50 },
+        { start: 80, end: 80 },
+        { start: 100, end: 120 },
+        { start: 130, end: null },
+      ],
+    })
+  })
+
+  it('拒绝 0、逆序区间与非法字符（与 Rust 后端保持一致）', () => {
+    expect(isValidChapterRange('0')).toBe(false)
+    expect(isValidChapterRange('0-10')).toBe(false)
+    expect(isValidChapterRange('50-10')).toBe(false)
+    expect(isValidChapterRange('10~5')).toBe(false)
+    expect(isValidChapterRange('abc')).toBe(false)
+    expect(isValidChapterRange('1-2-3')).toBe(false)
+    expect(isValidChapterRange('-10')).toBe(false)
+  })
+})
+
+describe('estimateBookChapterSelection', () => {
+  it('合并重叠与相邻区间，不重复计数', () => {
+    expect(estimateBookChapterSelection('1-50, 20-60, 61, 80')).toEqual({
+      kind: 'exact',
+      count: 62,
+    })
+  })
+
+  it('空串返回 all，开放区间返回 open', () => {
+    expect(estimateBookChapterSelection('')).toEqual({ kind: 'all' })
+    expect(estimateBookChapterSelection('10-')).toEqual({ kind: 'open', openStart: 10 })
+    expect(estimateBookChapterSelection('1-5, 10-')).toEqual({ kind: 'open', openStart: 10 })
+  })
+
+  it('非法表达式返回 invalid', () => {
+    expect(estimateBookChapterSelection('50-10')).toEqual({ kind: 'invalid' })
+  })
+})
+
+describe('formatExportSummary（彻底消除 NaN）', () => {
+  const b1 = book('书一')
+  const b2 = book('书二')
+
+  it('未选书与有非法范围时给出清晰提示', () => {
+    expect(formatExportSummary([], {})).toBe('未选择书籍')
+    expect(formatExportSummary([b1], { [b1.bookUrl]: '50-10' })).toBe('章节范围有误')
+  })
+
+  it('全留空时显示全部章节，绝不显示 约 NaN 章', () => {
+    expect(formatExportSummary([b1], {})).toBe('1 本书 · 全部章节')
+    expect(formatExportSummary([b1, b2], {})).toBe('2 本书 · 全部章节')
+  })
+
+  it('全部为闭区间时合并去重显示约 N 章', () => {
+    expect(
+      formatExportSummary([b1, b2], {
+        [b1.bookUrl]: '1-50, 40-55',
+        [b2.bookUrl]: '10',
+      }),
+    ).toBe('2 本书 · 约 56 章')
+  })
+
+  it('混选留空（全部章节）与手填范围时给出明确合并文案而非 NaN', () => {
+    const summary = formatExportSummary([b1, b2], {
+      [b1.bookUrl]: '1-50',
+      [b2.bookUrl]: '',
+    })
+    expect(summary).toBe('2 本书 · 已指定 50 章 + 其余全部')
+    expect(summary).not.toContain('NaN')
+  })
+
+  it('开放区间与留空混选时不出现 NaN', () => {
+    expect(formatExportSummary([b1], { [b1.bookUrl]: '11-' })).toBe('1 本书 · 从指定章至末尾')
+    expect(
+      formatExportSummary([b1, b2], { [b1.bookUrl]: '11-', [b2.bookUrl]: '' }),
+    ).toBe('2 本书 · 全部及剩余章节')
+  })
+})
+
+describe('validateExportRanges & selection helpers', () => {
+  const b1 = book('败犬女主', { durChapterIndex: 10 })
+  const b2 = book('红温型上单', { durChapterIndex: 0 })
+  const b3 = book('怪谈游戏')
+
+  it('validateExportRanges 只保留非空合法范围并忽略未选书籍', () => {
+    expect(
+      validateExportRanges([b1, b2], {
+        [b1.bookUrl]: ' 1-50 ',
+        [b2.bookUrl]: '   ',
+        [b3.bookUrl]: 'invalid-but-unselected',
+      }),
+    ).toEqual({
+      valid: true,
+      ranges: { [b1.bookUrl]: '1-50' },
+    })
+  })
+
+  it('buildFromCurrentProgressRange 转为 1-based 开放区间', () => {
+    expect(buildFromCurrentProgressRange(b1)).toBe('11-')
+    expect(buildFromCurrentProgressRange(b2)).toBe('1-')
+    expect(buildFromCurrentProgressRange(b3)).toBe('1-')
+  })
+
+  it('搜索筛选态全选匹配项不丢已隐藏的勾选', () => {
+    const initial = new Set([b1.bookUrl])
+    const merged = selectVisibleOrAllBooks(initial, [b1, b2, b3], [b2], true)
+    expect([...merged]).toEqual([b1.bookUrl, b2.bookUrl])
+
+    const all = selectVisibleOrAllBooks(initial, [b1, b2, b3], [b2], false)
+    expect([...all]).toEqual([b1.bookUrl, b2.bookUrl, b3.bookUrl])
+  })
+
+  it('toggleBookSelection 与 pruneChapterRanges 保持状态一致', () => {
+    const toggledOn = toggleBookSelection(new Set(), b1.bookUrl)
+    expect(toggledOn.has(b1.bookUrl)).toBe(true)
+    const toggledOff = toggleBookSelection(toggledOn, b1.bookUrl)
+    expect(toggledOff.has(b1.bookUrl)).toBe(false)
+
+    const ranges: Record<string, string> = { [b1.bookUrl]: '1-5', [b2.bookUrl]: '6-10' }
+    pruneChapterRanges(ranges, new Set([b2.bookUrl]))
+    expect(ranges).toEqual({ [b2.bookUrl]: '6-10' })
+  })
+
+  it('calcExportProgressPercent 钳位在 0..100', () => {
+    expect(
+      calcExportProgressPercent({
+        exportBookTotal: 2,
+        selectedBookCount: 2,
+        finishedBookCount: 1,
+        doneChapterCount: 5,
+        chapterTotal: 10,
+      }),
+    ).toBe(75)
+    expect(
+      calcExportProgressPercent({
+        exportBookTotal: 1,
+        selectedBookCount: 1,
+        finishedBookCount: 2,
+        doneChapterCount: 0,
+        chapterTotal: 0,
+      }),
+    ).toBe(100)
+  })
+})
