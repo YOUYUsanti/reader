@@ -21,6 +21,7 @@
           @auxclick.middle.prevent="closeTab(tab.id)"
         >
           <span v-if="tab.isSearching" class="tab-spinner" aria-hidden="true"></span>
+          <span v-else-if="tab.errorMsg" class="tab-dot is-error" aria-hidden="true"></span>
           <span v-else-if="tab.paused" class="tab-dot is-paused" aria-hidden="true"></span>
           <span v-else class="tab-dot is-done" aria-hidden="true"></span>
           <span class="tab-title">{{ tab.key }}</span>
@@ -83,6 +84,7 @@
             <span class="dot-pulse"></span>
             搜索中...
           </span>
+          <span v-else-if="activeTab.errorMsg" class="error-indicator">搜索受阻</span>
           <span v-else-if="activeTab.paused" class="paused-indicator">已停止</span>
           <span v-else class="result-count">({{ rankedResults.length }} 个结果)</span>
           <button
@@ -118,6 +120,15 @@
               <path d="m5 3 14 9-14 9V3z" />
             </svg>
             继续搜索
+          </button>
+          <button
+            v-else-if="activeTab.errorMsg"
+            type="button"
+            class="continue-btn"
+            title="重新搜索"
+            @click="refreshSearch"
+          >
+            重新搜索
           </button>
         </div>
       </div>
@@ -175,7 +186,36 @@
         </div>
       </div>
 
+      <div
+        v-if="activeTab.errorMsg && !activeTab.isSearching"
+        class="search-error-banner"
+        role="alert"
+      >
+        <div class="search-error-text">
+          <strong>无法完成搜索：</strong>
+          <span>{{ activeTab.errorMsg }}</span>
+        </div>
+        <div class="search-error-actions">
+          <button
+            v-if="!appStore.isWebMode && activeTab.errorMsg.includes('书源')"
+            type="button"
+            class="search-error-primary"
+            @click="openSourceManager"
+          >
+            打开书源管理
+          </button>
+          <button
+            type="button"
+            class="search-error-retry"
+            @click="refreshSearch"
+          >
+            重新搜索
+          </button>
+        </div>
+      </div>
+
       <BookGrid
+        v-if="!activeTab.errorMsg || rankedResults.length > 0"
         :books="rankedResults"
         :is-search="true"
         :shelf-book-urls="shelfBookUrls"
@@ -366,6 +406,10 @@ function continueSearch() {
 function refreshSearch() {
   if (!activeTab.value) return
   searchTabsStore.refreshTabSearch(activeTab.value.id, shelfStore.books)
+}
+
+function openSourceManager() {
+  appStore.showSourceManager = true
 }
 
 function backToShelf() {
@@ -590,6 +634,10 @@ function handleBookContextMenu({ book, event }: { book: Book | SearchBook; event
   background: #22c55e;
 }
 
+.tab-dot.is-error {
+  background: var(--color-danger, #ef4444);
+}
+
 .tab-dot.is-paused {
   background: var(--color-text-tertiary);
 }
@@ -709,6 +757,78 @@ function handleBookContextMenu({ book, event }: { book: Book | SearchBook; event
   font-size: var(--text-sm);
   font-weight: 400;
   color: var(--color-text-tertiary);
+}
+
+.error-indicator {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-danger, #dc2626);
+}
+
+.search-error-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--color-danger, #ef4444) 30%, transparent);
+  background: color-mix(in srgb, var(--color-danger, #ef4444) 8%, var(--color-bg-elevated));
+  color: var(--color-text);
+}
+
+.search-error-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.search-error-text strong {
+  color: var(--color-danger, #dc2626);
+}
+
+.search-error-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.search-error-primary,
+.search-error-retry {
+  padding: 6px 14px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  transition: all var(--duration-fast);
+}
+
+.search-error-primary {
+  color: var(--color-primary-soft-text);
+  background: var(--color-primary-soft-bg);
+  border: 1px solid var(--color-primary-border);
+}
+
+.search-error-primary:hover {
+  background: var(--color-primary-soft-bg-hover);
+}
+
+.search-error-retry {
+  color: var(--color-text-secondary);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border);
+}
+
+.search-error-retry:hover {
+  color: var(--color-text);
+  background: var(--color-bg-hover);
 }
 
 .dot-pulse {

@@ -197,6 +197,7 @@ export const useSearchTabsStore = defineStore('searchTabs', () => {
     stream.addEventListener('end', (event) => {
       const current = isCurrent()
       if (!current) return
+      if (current.errorMsg) return
       const payload = event.data as {
         lastIndex?: number
         hasMore?: boolean
@@ -219,12 +220,20 @@ export const useSearchTabsStore = defineStore('searchTabs', () => {
       const current = isCurrent()
       if (!current) return
       const maybeData = (event as { data?: { errorMsg?: string } } | undefined)?.data
-      current.errorMsg = typeof maybeData?.errorMsg === 'string' ? maybeData.errorMsg : '搜索连接中断'
+      const rawMsg = typeof maybeData?.errorMsg === 'string' ? maybeData.errorMsg.trim() : ''
+      current.errorMsg = rawMsg || '搜索连接中断'
       current.isSearching = false
+      current.complete = false
+      current.resultsFromCache = false
       streams.delete(tabId)
       stream.close()
       current.updatedAt = Date.now()
-      commitTabCache(current, false)
+      if (current.results.length > 0) {
+        commitTabCache(current, false)
+      } else {
+        const cacheKey = tabSessionCacheKey(current)
+        if (cacheKey) sessionCache.delete(cacheKey)
+      }
     }
 
     stream.addEventListener('error', handleStreamError)
@@ -304,15 +313,20 @@ export const useSearchTabsStore = defineStore('searchTabs', () => {
     const group = options.group || ''
     const sourceUrl = options.sourceUrl || ''
 
-    // 若已有完全同条件标签，直接激活而不重复开新流。
+    // 若已有完全同条件标签，优先激活而不重复开新流；
+    // 但若上次出错或空结果结束，再次提交（如按回车重试）应主动重新搜索。
     const existing = tabs.value.find(
       (t) => t.key === nextKey && t.scope === scope && t.group === group && t.sourceUrl === sourceUrl,
     )
     if (existing) {
       activeTabId.value = existing.id
       isViewOpen.value = true
-      if (!existing.isSearching && !existing.paused && !existing.complete && existing.results.length === 0) {
-        startTabSearch(existing.id, false, shelfBooks)
+      if (
+        !existing.isSearching
+        && !existing.paused
+        && (Boolean(existing.errorMsg) || existing.results.length === 0)
+      ) {
+        refreshTabSearch(existing.id, shelfBooks)
       }
       return existing
     }
