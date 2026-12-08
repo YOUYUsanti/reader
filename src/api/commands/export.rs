@@ -15,7 +15,10 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 
-use crate::api::commands::book::{normalized_url_arg, resolve_book_source};
+use crate::api::commands::book::{
+    classify_cache_error, normalized_url_arg, resolve_book_source, CacheCancellationGuard,
+    CacheCircuitBreaker, CacheFailureKind,
+};
 use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
@@ -642,15 +645,80 @@ pub async fn export_books_sse(
 }
 
 const EXPORT_CONCURRENCY: usize = 16;
+const EXPORT_ONLINE_CONCURRENCY: usize = 8;
 
 struct OnlineBatchDownloadOutcome {
     succeeded_urls: Vec<String>,
     failed_groups: Vec<(UniqueChapterGroup, String)>,
     downloaded_chapters: usize,
+    circuit_stop_reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExportBreakerStep {
+    Success,
+    Cancelled,
+    Failure {
+        reason: String,
+        trip_reason: Option<String>,
+    },
+}
+
+fn step_export_breaker(
+    breaker: &mut CacheCircuitBreaker,
+    res: &Result<String, AppError>,
+) -> ExportBreakerStep {
+    match res {
+        Ok(_) => {
+            breaker.record_success();
+            ExportBreakerStep::Success
+        }
+        Err(err) => {
+            let kind = classify_cache_error(err);
+            if kind == CacheFailureKind::Cancelled {
+                return ExportBreakerStep::Cancelled;
+            }
+            let trip_reason = breaker.record_failure(&kind).map(|(_, msg)| msg);
+            ExportBreakerStep::Failure {
+                reason: err.to_string(),
+                trip_reason,
+            }
+        }
+    }
+}
+
+fn merge_retry_failed_groups(
+    pass1_failed: Vec<(UniqueChapterGroup, String)>,
+    pass2_succeeded_urls: &[String],
+    pass2_failed: Vec<(UniqueChapterGroup, String)>,
+) -> Vec<(UniqueChapterGroup, String)> {
+    let succeeded_set: HashSet<&str> = pass2_succeeded_urls.iter().map(String::as_str).collect();
+    let updated_reasons: HashMap<String, String> = pass2_failed
+        .into_iter()
+        .map(|(g, reason)| (g.url, reason))
+        .collect();
+    pass1_failed
+        .into_iter()
+        .filter(|(g, _)| !succeeded_set.contains(g.url.as_str()))
+        .map(|(g, old_reason)| {
+            let reason = updated_reasons.get(&g.url).cloned().unwrap_or(old_reason);
+            (g, reason)
+        })
+        .collect()
+}
+
+fn should_abort_batch_as_cancelled(
+    export_cancelled: bool,
+    external_cancelled: bool,
+    circuit_stop_reason: &Option<String>,
+    cancel_flag_set: bool,
+) -> bool {
+    export_cancelled
+        || (circuit_stop_reason.is_none() && (external_cancelled || cancel_flag_set))
 }
 
 /// 按唯一 URL 并发下载一批缺失在线章节并写入本地缓存，再回填该 URL 对应的全部目录槽位；
-/// 中途取消时同样带回已成功下载的 URL 列表以同步缓存清单。
+/// 内置与缓存管理一致的智能熔断器，中途取消或熔断时等待在途任务排空并带回已成功下载的 URL 列表。
 #[allow(clippy::too_many_arguments)]
 async fn download_online_chapters_batch(
     state: &AppState,
@@ -669,6 +737,7 @@ async fn download_online_chapters_batch(
     book_index: usize,
     cancel: &ExportCancelToken,
     cancel_signal: &CancelSignal,
+    commit_lock: Option<Arc<tokio::sync::Mutex<()>>>,
 ) -> Result<OnlineBatchDownloadOutcome, (AppError, Vec<String>)> {
     let mut tasks: JoinSet<(usize, Result<String, AppError>)> = JoinSet::new();
     let mut next_pos = 0usize;
@@ -677,19 +746,45 @@ async fn download_online_chapters_batch(
     let mut failed_chapter_count = 0usize;
     let mut succeeded_urls = Vec::new();
     let mut failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
+    let mut breaker = CacheCircuitBreaker::default();
+    let mut circuit_stop_reason: Option<String> = None;
+    let mut external_cancelled = false;
+    let mut user_cancelled = cancel.is_cancelled();
     let is_retry = stage == "retrying";
     let retry_chapter_total: usize = target_groups.iter().map(|g| g.indices.len()).sum();
 
-    while next_pos < target_groups.len() || !tasks.is_empty() {
-        if cancel.is_cancelled() {
-            tasks.abort_all();
-            return Err((
-                AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
-                succeeded_urls,
-            ));
+    if user_cancelled || cancel_signal.load(Ordering::Acquire) {
+        cancel_signal.store(true, Ordering::SeqCst);
+        return Err((
+            AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
+            succeeded_urls,
+        ));
+    }
+
+    while (circuit_stop_reason.is_none()
+        && !user_cancelled
+        && !external_cancelled
+        && next_pos < target_groups.len())
+        || !tasks.is_empty()
+    {
+        if !user_cancelled && cancel.is_cancelled() {
+            user_cancelled = true;
+            cancel_signal.store(true, Ordering::SeqCst);
+        }
+        if !external_cancelled
+            && circuit_stop_reason.is_none()
+            && !user_cancelled
+            && cancel_signal.load(Ordering::Acquire)
+        {
+            external_cancelled = true;
         }
 
-        while tasks.len() < EXPORT_CONCURRENCY && next_pos < target_groups.len() {
+        while circuit_stop_reason.is_none()
+            && !user_cancelled
+            && !external_cancelled
+            && tasks.len() < EXPORT_ONLINE_CONCURRENCY
+            && next_pos < target_groups.len()
+        {
             let group_idx = next_pos;
             let group = &target_groups[group_idx];
             let svc = state.clone();
@@ -698,15 +793,17 @@ async fn download_online_chapters_batch(
             let source_clone = Arc::clone(source);
             let ch_url = group.url.clone();
             let chapter_cancel = cancel_signal.clone();
+            let worker_commit_lock = commit_lock.clone();
             tasks.spawn(async move {
                 let content = match tokio::time::timeout(
                     EXPORT_CHAPTER_TIMEOUT,
-                    svc.book_service.get_content_cancellable(
+                    svc.book_service.get_content_strict_cancellable(
                         &user_ns_owned,
                         &book_url_owned,
                         source_clone.as_ref(),
                         &ch_url,
                         Some(&chapter_cancel),
+                        worker_commit_lock.as_deref(),
                     ),
                 )
                 .await
@@ -726,48 +823,67 @@ async fn download_online_chapters_batch(
             break;
         }
 
-        let res = tokio::select! {
-            _ = cancel.wait_cancelled() => {
-                tasks.abort_all();
-                return Err((
-                    AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
-                    succeeded_urls,
-                ));
-            }
-            joined = tasks.join_next() => match joined {
+        let res = if user_cancelled {
+            match tasks.join_next().await {
                 Some(Ok(r)) => r,
                 Some(Err(join_err)) => {
-                    completed_chapters += 1;
                     tracing::warn!("export chapter download task join error: {join_err}");
                     continue;
                 }
                 None => break,
-            },
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.wait_cancelled() => {
+                    user_cancelled = true;
+                    cancel_signal.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                joined = tasks.join_next() => match joined {
+                    Some(Ok(r)) => r,
+                    Some(Err(join_err)) => {
+                        if circuit_stop_reason.is_none() && !external_cancelled {
+                            completed_chapters += 1;
+                        }
+                        tracing::warn!("export chapter download task join error: {join_err}");
+                        continue;
+                    }
+                    None => break,
+                },
+            }
         };
 
         let (group_idx, content_res) = res;
         let group = &target_groups[group_idx];
         let slot_count = group.indices.len();
-        completed_chapters += slot_count;
 
-        match content_res {
-            Ok(c) => {
-                let plain = crate::export::html_to_plain_text(&c);
-                for &ci in &group.indices {
-                    results[ci] = Some((chapters[ci].title.clone(), plain.clone()));
+        match step_export_breaker(&mut breaker, &content_res) {
+            ExportBreakerStep::Success => {
+                completed_chapters += slot_count;
+                if let Ok(c) = content_res {
+                    let plain = crate::export::html_to_plain_text(&c);
+                    for &ci in &group.indices {
+                        results[ci] = Some((chapters[ci].title.clone(), plain.clone()));
+                    }
+                    succeeded_urls.push(group.url.clone());
+                    downloaded_chapters += slot_count;
                 }
-                succeeded_urls.push(group.url.clone());
-                downloaded_chapters += slot_count;
             }
-            Err(err) => {
-                if cancel.is_cancelled() {
-                    tasks.abort_all();
-                    return Err((
-                        AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
-                        succeeded_urls,
-                    ));
+            ExportBreakerStep::Cancelled => {
+                if !user_cancelled && cancel.is_cancelled() {
+                    user_cancelled = true;
+                } else if circuit_stop_reason.is_none() && !user_cancelled {
+                    external_cancelled = true;
                 }
-                let reason = err.to_string();
+                continue;
+            }
+            ExportBreakerStep::Failure { reason, trip_reason } => {
+                if !user_cancelled && cancel.is_cancelled() {
+                    user_cancelled = true;
+                    cancel_signal.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                completed_chapters += slot_count;
                 tracing::debug!(
                     "export chapter download failed (stage={stage}, url={}, title={}): {reason}",
                     group.url,
@@ -775,6 +891,12 @@ async fn download_online_chapters_batch(
                 );
                 failed_chapter_count += slot_count;
                 failed_groups.push((group.clone(), reason));
+                if circuit_stop_reason.is_none() && !user_cancelled && !external_cancelled {
+                    if let Some(msg) = trip_reason {
+                        circuit_stop_reason = Some(msg);
+                        cancel_signal.store(true, Ordering::SeqCst);
+                    }
+                }
             }
         }
 
@@ -798,10 +920,23 @@ async fn download_online_chapters_batch(
         }));
     }
 
+    if should_abort_batch_as_cancelled(
+        user_cancelled || cancel.is_cancelled(),
+        external_cancelled,
+        &circuit_stop_reason,
+        cancel_signal.load(Ordering::Acquire),
+    ) {
+        return Err((
+            AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
+            succeeded_urls,
+        ));
+    }
+
     Ok(OnlineBatchDownloadOutcome {
         succeeded_urls,
         failed_groups,
         downloaded_chapters,
+        circuit_stop_reason,
     })
 }
 
@@ -931,6 +1066,10 @@ async fn export_one(
             let mut final_failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
 
             if !missing_groups.is_empty() {
+                let book_cache_guard = CacheCancellationGuard::register(&book.book_url)?;
+                let batch_cancel_signal = book_cache_guard.flag();
+                let batch_commit_lock = Some(book_cache_guard.commit_lock());
+
                 let _ = on_event.send(json!({
                     "event": "progress",
                     "bookIndex": book_index,
@@ -961,7 +1100,8 @@ async fn export_one(
                     on_event,
                     book_index,
                     cancel,
-                    &cancel_signal,
+                    &batch_cancel_signal,
+                    batch_commit_lock.clone(),
                 )
                 .await
                 {
@@ -977,13 +1117,15 @@ async fn export_one(
                 all_succeeded_urls.extend(pass1.succeeded_urls);
                 downloaded_chapters += pass1.downloaded_chapters;
                 final_failed_groups = pass1.failed_groups;
+                let mut circuit_stop_reason = pass1.circuit_stop_reason;
 
-                // 2b. 首轮若有零星失败章节，自动按唯一 URL 做一次补漏重试。
+                // 2b. 仅在未触发智能熔断且首轮存在部分成功或小批量时做一次补漏重试。
                 let pass1_failed_chapters: usize = final_failed_groups
                     .iter()
                     .map(|(g, _)| g.indices.len())
                     .sum();
-                if !cancel.is_cancelled()
+                if circuit_stop_reason.is_none()
+                    && !cancel.is_cancelled()
                     && should_retry_failed_chapters(pass1_failed_chapters, missing_total)
                 {
                     let retry_groups: Vec<UniqueChapterGroup> = final_failed_groups
@@ -1030,7 +1172,8 @@ async fn export_one(
                         on_event,
                         book_index,
                         cancel,
-                        &cancel_signal,
+                        &batch_cancel_signal,
+                        batch_commit_lock,
                     )
                     .await
                     {
@@ -1048,9 +1191,16 @@ async fn export_one(
                             return Err(err);
                         }
                     };
-                    all_succeeded_urls.extend(pass2.succeeded_urls);
+                    all_succeeded_urls.extend(pass2.succeeded_urls.iter().cloned());
                     downloaded_chapters += pass2.downloaded_chapters;
-                    final_failed_groups = pass2.failed_groups;
+                    final_failed_groups = merge_retry_failed_groups(
+                        final_failed_groups,
+                        &pass2.succeeded_urls,
+                        pass2.failed_groups,
+                    );
+                    if pass2.circuit_stop_reason.is_some() {
+                        circuit_stop_reason = pass2.circuit_stop_reason;
+                    }
                 }
 
                 // 将本次自动下载结果同步回缓存清单，失败章也可在缓存管理中直接重试。
@@ -1076,6 +1226,14 @@ async fn export_one(
                         false,
                     )
                     .await;
+                drop(book_cache_guard);
+
+                if let Some(reason) = circuit_stop_reason {
+                    return Err(AppError::BadRequest(format!(
+                        "导出自动下载已熔断停止：{reason}。已保留本地 {} 章缓存未丢失；请前往「缓存管理」换书源，或取消勾选「导出前自动下载未缓存章节」仅导出已缓存章节",
+                        cached_chapters + downloaded_chapters
+                    )));
+                }
 
                 for (group, _) in &final_failed_groups {
                     for &ci in &group.indices {
@@ -1923,5 +2081,76 @@ mod tests {
             .await
             .expect("cancel waiter should wake promptly")
             .expect("waiter task should succeed");
+    }
+
+    #[test]
+    fn export_breaker_trips_on_parse_failures_429_and_404_streak_and_ignores_cancelled() {
+        // 1) 连续 5 次解析失败触发熔断
+        let mut parse_breaker = CacheCircuitBreaker::default();
+        for i in 0..4 {
+            let step = step_export_breaker(
+                &mut parse_breaker,
+                &Err(AppError::BadRequest("书源正文解析为空，请检查正文规则".to_string())),
+            );
+            assert!(matches!(step, ExportBreakerStep::Failure { trip_reason: None, .. }), "iter {i}");
+        }
+        let trip = step_export_breaker(
+            &mut parse_breaker,
+            &Err(AppError::BadRequest("书源正文解析为空，请检查正文规则".to_string())),
+        );
+        assert!(matches!(trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+
+        // 2) HTTP 429 立即熔断
+        let mut rate_breaker = CacheCircuitBreaker::default();
+        let rate_trip = step_export_breaker(
+            &mut rate_breaker,
+            &Err(AppError::BadRequest("HTTP 429 (Retry-After: 10)".to_string())),
+        );
+        assert!(matches!(rate_trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+
+        // 3) 连续 10 章 404 触发软暂停
+        let mut not_found_breaker = CacheCircuitBreaker::default();
+        for _ in 0..9 {
+            let step = step_export_breaker(&mut not_found_breaker, &Err(AppError::BadRequest("HTTP 404".to_string())));
+            assert!(matches!(step, ExportBreakerStep::Failure { trip_reason: None, .. }));
+        }
+        let nf_trip = step_export_breaker(&mut not_found_breaker, &Err(AppError::BadRequest("HTTP 404".to_string())));
+        assert!(matches!(nf_trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+
+        // 4) 取消错误不触发熔断
+        let cancelled = step_export_breaker(
+            &mut not_found_breaker,
+            &Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR))),
+        );
+        assert_eq!(cancelled, ExportBreakerStep::Cancelled);
+
+        // 5) 书级外部取消（即使非用户 ExportCancelToken）绝不退化为正常完成，内部熔断优先保留熔断原因
+        assert!(should_abort_batch_as_cancelled(false, true, &None, true));
+        assert!(should_abort_batch_as_cancelled(false, false, &None, true));
+        assert!(!should_abort_batch_as_cancelled(
+            false,
+            false,
+            &Some("检测到书源限流".to_string()),
+            true
+        ));
+
+        // 6) pass2 中途熔断时保留 pass1 未重试到的失败记录
+        let g1 = UniqueChapterGroup {
+            url: "u1".into(),
+            title: "c1".into(),
+            indices: vec![0],
+        };
+        let g2 = UniqueChapterGroup {
+            url: "u2".into(),
+            title: "c2".into(),
+            indices: vec![1],
+        };
+        let merged = merge_retry_failed_groups(
+            vec![(g1.clone(), "err1".into()), (g2.clone(), "err2".into())],
+            &["u1".to_string()],
+            vec![],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.url, "u2");
     }
 }

@@ -51,6 +51,17 @@
               <p class="progress-chapter">{{ currentChapterName || '正在准备…' }}</p>
               <button class="btn btn-quiet" type="button" @click="stopWorking">停止缓存</button>
             </div>
+            <div v-else-if="rescueOutcome" class="rescue-block" role="status">
+              <div class="rescue-head">
+                <strong>{{ rescueOutcome.stopReason === 'local_error' ? '本地写入异常，已停止' : '检测到书源异常，已自动熔断' }}</strong>
+                <button class="link-btn" type="button" @click="rescueOutcome = null">知道了</button>
+              </div>
+              <p class="rescue-msg">{{ rescueOutcome.circuitReason }}</p>
+              <p class="rescue-meta">新增 {{ rescueOutcome.newlyCached }} 章 · 失败 {{ rescueOutcome.failed }} 章 · 未请求 {{ rescueOutcome.unattempted }} 章</p>
+              <div v-if="rescueOutcome.stopReason !== 'local_error'" class="rescue-actions">
+                <button class="btn btn-accent" type="button" @click="openSourceSwitch">换书源</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -58,6 +69,12 @@
         <section class="group">
           <div class="group-head"><h4>缓存到本地</h4></div>
           <div class="card card-rows">
+            <button class="row-btn" type="button" @click="openSourceSwitch">
+              <span class="row-text">
+                <span class="row-label">切换书源</span>
+                <span class="row-sub">当前源失效或太慢时，直接换其他可用源</span>
+              </span>
+            </button>
             <button class="row-btn" type="button" @click="startServerCaching(50)">
               <span class="row-text">
                 <span class="row-label">后续 50 章</span>
@@ -114,6 +131,13 @@ const progress = ref(0)
 const currentStatus = ref('准备中...')
 const currentChapterName = ref('')
 const localCachedCount = ref(0)
+const rescueOutcome = ref<{
+  stopReason: 'circuit_open' | 'local_error'
+  circuitReason: string
+  newlyCached: number
+  failed: number
+  unattempted: number
+} | null>(null)
 const isLocalBookInServer = computed(() => isLocalBook(store.book))
 let sse: SseLike | null = null
 let activeTaskId: string | undefined
@@ -141,6 +165,7 @@ async function refreshStats() {
 function startServerCaching(count: number) {
   if (!store.book || isLocalBookInServer.value) return
   stopWorking()
+  rescueOutcome.value = null
   working.value = true
   progress.value = 0
   currentStatus.value = '连接本地缓存任务...'
@@ -190,11 +215,19 @@ function startServerCaching(count: number) {
         cachedCount?: number
         newlyCachedCount?: number
         failedCount?: number
+        unattemptedCount?: number
         stopReason?: string
         circuitReason?: string | null
       }
       if (data.stopReason === 'circuit_open' || data.stopReason === 'local_error') {
         currentStatus.value = data.circuitReason || '检测到异常，已自动停止缓存'
+        rescueOutcome.value = {
+          stopReason: data.stopReason,
+          circuitReason: currentStatus.value,
+          newlyCached: data.newlyCachedCount ?? 0,
+          failed: data.failedCount ?? 0,
+          unattempted: data.unattemptedCount ?? 0,
+        }
         appStore.showToast(currentStatus.value, 'warning')
       } else if (data.stopReason === 'cancelled') {
         currentStatus.value = `已停止缓存（新增 ${data.newlyCachedCount ?? 0} 章）`
@@ -235,6 +268,10 @@ function closeSSE() {
     sse.close()
     sse = null
   }
+}
+
+function openSourceSwitch() {
+  store.openPanel('source', 'cache')
 }
 
 function stopWorking() {
@@ -638,6 +675,56 @@ function stopWorking() {
 
 .link-btn:hover {
   background: var(--cm-accent-fill);
+}
+
+.rescue-block {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--cm-danger) 28%, transparent);
+  background: color-mix(in srgb, var(--cm-danger) 7%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rescue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--cm-danger);
+}
+
+.rescue-msg {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cm-label);
+}
+
+.rescue-meta {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--cm-muted);
+}
+
+.rescue-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.btn-accent {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--cm-accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1249,12 +1249,25 @@ impl BookService {
     }
 
     async fn check_source_response(&self, user_ns: &str, source: &BookSource, res: FetchResponse) -> Result<FetchResponse, AppError> {
+        self.check_source_response_cancellable(user_ns, source, res, None).await
+    }
+
+    async fn check_source_response_cancellable(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        res: FetchResponse,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<FetchResponse, AppError> {
         if source.login_check_js.as_deref().unwrap_or("").trim().is_empty() { return Ok(res); }
         let retry_url = res.url.clone();
         let (checked, login_requested) = self.run_source_task(user_ns, source, move |source| apply_login_check_js(source, res)).await??;
         // `source.login()`: 校验脚本已请求重新登录(典型: 响应 401/40101)。
         // 用已保存的登录信息重跑 loginUrl, 再用同一个 URL 重取一次。
         if !login_requested { return Ok(checked); }
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         if let Err(err) = self.run_source_login(source, Some("login".into()), None).await {
             tracing::warn!("source.login() 重新登录失败: {err:?}");
             return Ok(checked);
@@ -1266,9 +1279,12 @@ impl BookService {
                 return Ok(checked);
             }
         };
-        match self.fetch_with_rate(user_ns, source, spec).await {
+        match self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await {
             Ok(retried) => Ok(retried),
             Err(err) => {
+                if is_cancelled(cancel) {
+                    return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+                }
                 tracing::warn!("source.login() 重取响应失败: {err:?}");
                 Ok(checked)
             }
@@ -1650,7 +1666,7 @@ impl BookService {
         if is_cancelled(cancel) {
             return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
         }
-        self.check_source_response(user_ns, source, res).await
+        self.check_source_response_cancellable(user_ns, source, res, cancel).await
     }
 
     async fn fetch_with_rate(
@@ -2924,6 +2940,30 @@ impl BookService {
             cancel,
             false,
             None,
+        )
+        .await
+    }
+
+    pub async fn get_content_strict_cancellable(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        cancel: Option<&CancelSignal>,
+        commit_lock: Option<&tokio::sync::Mutex<()>>,
+    ) -> Result<String, AppError> {
+        self.get_content_inner(
+            user_ns,
+            book_url,
+            source,
+            chapter_url,
+            None,
+            false,
+            None,
+            cancel,
+            true,
+            commit_lock,
         )
         .await
     }

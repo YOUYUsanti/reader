@@ -1,5 +1,5 @@
 <template>
-  <section class="csp-panel" aria-label="切换书源">
+  <section class="csp-panel" tabindex="-1" aria-label="切换书源">
     <header class="csp-head">
       <div class="csp-head-main">
         <h4>切换书源</h4>
@@ -599,5 +599,9 @@ onUnmounted(() => {
 .csp-ghost:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.csp-panel:focus {
+  outline: none;
 }
 </style>

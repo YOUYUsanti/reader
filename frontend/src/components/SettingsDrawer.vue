@@ -177,7 +177,7 @@
                 <path d="M3 9h18" />
               </svg>
               窗口与启动
-              <span class="section-badge">{{ appVersion }}</span>
+              <span class="section-badge" :title="appBuildFingerprint ? `构建指纹: ${appBuildFingerprint}` : ''">{{ appVersionLabel }}</span>
             </h3>
             <div v-if="isDesktopApp" class="setting-switch-row">
               <div class="setting-switch-copy">
@@ -630,6 +630,8 @@ const appStore = useAppStore()
 const readerStore = useReaderStore()
 const route = useRoute()
 const appVersion = __APP_VERSION__
+const appBuildFingerprint = typeof __APP_BUILD_FINGERPRINT__ !== 'undefined' ? __APP_BUILD_FINGERPRINT__ : ''
+const appVersionLabel = appBuildFingerprint ? `${appVersion} · ${appBuildFingerprint}` : appVersion
 const isDesktopApp = isTauriRuntime()
 const backgroundInputRef = ref<HTMLInputElement | null>(null)
 const drawerBodyRef = ref<HTMLElement | null>(null)

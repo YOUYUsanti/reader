@@ -13,6 +13,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set build metadata
+        shell: bash
+        run: |
+          echo "READER_BUILD_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "READER_BUILD_UTC=$(date -u +'%Y-%m-%d %H:%MZ')" >> "$GITHUB_ENV"
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:

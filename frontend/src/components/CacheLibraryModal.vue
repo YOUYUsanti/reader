@@ -109,7 +109,7 @@
               </div>
             </aside>
 
-            <main class="cl-detail">
+            <main ref="detailRef" class="cl-detail">
               <button v-if="mobileDetail && !!selected" class="cl-back" type="button" @click="backToList">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m15 18-6-6 6-6" /></svg>
                 返回书籍列表
@@ -213,7 +213,7 @@
                       v-if="canSwitchSource && selectedOutcome.stopReason !== 'local_error'"
                       class="cl-rescue-primary"
                       type="button"
-                      @click="sourcePanelOpen = true"
+                      @click="openSourcePanel"
                     >换书源</button>
                     <button
                       v-if="detailFailed > 0"
@@ -313,7 +313,7 @@
                     </div>
                   </div>
                   <div class="cl-fail-list">
-                    <div v-for="entry in selected.failedChapters" :key="entry.url" class="cl-fail-row">
+                    <div v-for="entry in visibleFailedChapters" :key="entry.url" class="cl-fail-row">
                       <div class="cl-fail-main">
                         <span class="cl-fail-title">{{ entry.title }}</span>
                         <span class="cl-fail-reason" :title="entry.reason">{{ entry.reason || '未知原因' }}</span>
@@ -322,6 +322,12 @@
                       <button class="cl-mini-btn" type="button" :disabled="detailBusy" @click="retryChapter(entry)">重试</button>
                     </div>
                   </div>
+                  <button
+                    v-if="remainingFailedCount > 0"
+                    class="cl-load-more"
+                    type="button"
+                    @click="failedLimit += FAILED_PAGE_STEP"
+                  >显示更多失败章（还有 {{ remainingFailedCount }} 章）</button>
                 </section>
                 <div class="cl-actions">
                   <template v-if="selectedChapterUrls.size">
@@ -448,6 +454,7 @@ const mobileDetail = ref(false)
 const menuOpen = ref(false)
 const moreOpen = ref(false)
 const listRef = ref<HTMLElement | null>(null)
+const detailRef = ref<HTMLElement | null>(null)
 const chapterSectionRef = ref<HTMLElement | null>(null)
 const abortingUrl = ref<string | null>(null)
 const overwriteCached = ref(false)
@@ -465,6 +472,9 @@ let cacheOverviewToken = 0
 const chapterTab = ref<ChapterTab>('missing')
 const chapterQuery = ref('')
 const chapterLimit = ref(120)
+const FAILED_PAGE_SIZE = 30
+const FAILED_PAGE_STEP = 50
+const failedLimit = ref(FAILED_PAGE_SIZE)
 const selectedChapterUrls = ref<Set<string>>(new Set())
 
 const tasks = ref<Record<string, TaskState>>({})
@@ -552,6 +562,8 @@ const filteredChapters = computed<CacheChapterEntry[]>(() => {
 })
 
 const visibleChapters = computed(() => filteredChapters.value.slice(0, chapterLimit.value))
+const visibleFailedChapters = computed(() => (selected.value?.failedChapters ?? []).slice(0, failedLimit.value))
+const remainingFailedCount = computed(() => Math.max(0, (selected.value?.failedChapters.length ?? 0) - visibleFailedChapters.value.length))
 const chapterEmptyText = computed(() => {
   if (!manifest.value) return '章节目录读取失败'
   if (!chaptersOfBook.value.length) return '目录尚未缓存'
@@ -676,6 +688,7 @@ async function loadManifest(bookUrl: string) {
 
 function selectBook(bookUrl: string) {
   selectedUrl.value = bookUrl
+  failedLimit.value = FAILED_PAGE_SIZE
   if (window.innerWidth <= 860) mobileDetail.value = true
   menuOpen.value = false
   moreOpen.value = false
@@ -959,14 +972,27 @@ async function clearFailedRecords(book: CacheBookOverview) {
   }
 }
 
-function toggleSourcePanel() {
-  sourcePanelOpen.value = !sourcePanelOpen.value
+function openSourcePanel() {
   moreOpen.value = false
+  sourcePanelOpen.value = true
+  nextTick(() => {
+    detailRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
+    const panel = detailRef.value?.querySelector<HTMLElement>('.csp-panel')
+    panel?.focus({ preventScroll: true })
+  })
+}
+
+function toggleSourcePanel() {
+  moreOpen.value = false
+  if (sourcePanelOpen.value) {
+    sourcePanelOpen.value = false
+    return
+  }
+  openSourcePanel()
 }
 
 function openSourcePanelFromMenu() {
-  moreOpen.value = false
-  sourcePanelOpen.value = true
+  openSourcePanel()
 }
 
 async function handleSwitchSource(candidate: SearchBook, cleanOldCache: boolean) {
@@ -2133,6 +2159,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  max-height: 320px;
+  overflow-y: auto;
 }
 
 .cl-fail-row {

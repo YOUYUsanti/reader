@@ -1410,19 +1410,7 @@ pub async fn delete_invalid_book_sources(
         .filter(|source| book_source_has_group(source, INVALID_BOOK_SOURCE_GROUP))
         .map(|source| source.book_source_url.clone())
         .collect::<Vec<_>>();
-    // 一条 SQL 批量删除, 不再逐条 await(删几百条时那是几百次往返)。
-    let deleted = state
-        .book_source_service
-        .delete_many(&user_ns, &invalid_urls)
-        .await?;
     let invalid_url_set = invalid_urls.iter().cloned().collect::<HashSet<_>>();
-    if let Err(err) = state
-        .book_service
-        .remove_source_candidates(&user_ns, &invalid_url_set)
-        .await
-    {
-        tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
-    }
     let cache_task_books = state
         .book_service
         .books_for_sources(&user_ns, &invalid_url_set)
@@ -1430,7 +1418,23 @@ pub async fn delete_invalid_book_sources(
         .into_iter()
         .map(|book| book.book_url)
         .collect::<Vec<_>>();
-    crate::api::commands::book::cancel_cache_tasks_for_books(&cache_task_books);
+    let _cache_guard = crate::api::commands::book::cancel_and_wait_cache_tasks_for_books(
+        &cache_task_books,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    // 一条 SQL 批量删除, 不再逐条 await(删几百条时那是几百次往返)。
+    let deleted = state
+        .book_source_service
+        .delete_many(&user_ns, &invalid_urls)
+        .await?;
+    if let Err(err) = state
+        .book_service
+        .remove_source_candidates(&user_ns, &invalid_url_set)
+        .await
+    {
+        tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
+    }
     state
         .book_service
         .delete_caches_for_sources(&user_ns, &invalid_url_set)
@@ -1456,15 +1460,7 @@ pub async fn delete_book_source_core(
     let url = req
         .book_source_url
         .ok_or_else(|| AppError::BadRequest("bookSourceUrl required".to_string()))?;
-    state.book_source_service.delete(&user_ns, &url).await?;
     let removed_sources = HashSet::from([url.clone()]);
-    if let Err(err) = state
-        .book_service
-        .remove_source_candidates(&user_ns, &removed_sources)
-        .await
-    {
-        tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
-    }
     let cache_task_books = state
         .book_service
         .books_for_sources(&user_ns, &removed_sources)
@@ -1472,7 +1468,19 @@ pub async fn delete_book_source_core(
         .into_iter()
         .map(|book| book.book_url)
         .collect::<Vec<_>>();
-    crate::api::commands::book::cancel_cache_tasks_for_books(&cache_task_books);
+    let _cache_guard = crate::api::commands::book::cancel_and_wait_cache_tasks_for_books(
+        &cache_task_books,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    state.book_source_service.delete(&user_ns, &url).await?;
+    if let Err(err) = state
+        .book_service
+        .remove_source_candidates(&user_ns, &removed_sources)
+        .await
+    {
+        tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
+    }
     state
         .book_service
         .delete_caches_for_sources(&user_ns, &removed_sources)
@@ -1507,6 +1515,18 @@ pub async fn delete_book_sources_core(
     }
     // 与"删除失效"同样改成批量: 逐个 await 删除 + 逐个清 Cookie 是 4N 次往返/锁。
     let deleted_list = deleted_urls.iter().cloned().collect::<Vec<_>>();
+    let cache_task_books = state
+        .book_service
+        .books_for_sources(&user_ns, &deleted_urls)
+        .await
+        .into_iter()
+        .map(|book| book.book_url)
+        .collect::<Vec<_>>();
+    let _cache_guard = crate::api::commands::book::cancel_and_wait_cache_tasks_for_books(
+        &cache_task_books,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
     state
         .book_source_service
         .delete_many(&user_ns, &deleted_list)
@@ -1518,14 +1538,6 @@ pub async fn delete_book_sources_core(
     {
         tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
     }
-    let cache_task_books = state
-        .book_service
-        .books_for_sources(&user_ns, &deleted_urls)
-        .await
-        .into_iter()
-        .map(|book| book.book_url)
-        .collect::<Vec<_>>();
-    crate::api::commands::book::cancel_cache_tasks_for_books(&cache_task_books);
     state
         .book_service
         .delete_caches_for_sources(&user_ns, &deleted_urls)
@@ -1573,6 +1585,18 @@ pub async fn delete_all_book_sources(
                 && !is_local_pdf_origin(origin)
         }));
     }
+    let cache_task_books = state
+        .book_service
+        .books_for_sources(&user_ns, &deleted_urls)
+        .await
+        .into_iter()
+        .map(|book| book.book_url)
+        .collect::<Vec<_>>();
+    let _cache_guard = crate::api::commands::book::cancel_and_wait_cache_tasks_for_books(
+        &cache_task_books,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
     state.book_source_service.delete_all(&user_ns).await?;
     if let Err(err) = state
         .book_service
@@ -1582,14 +1606,6 @@ pub async fn delete_all_book_sources(
         tracing::warn!("清理书源候选失败(继续删除缓存): {err}");
     }
     // 清空书源时一并清空这些源留下的全部章节缓存。
-    let cache_task_books = state
-        .book_service
-        .books_for_sources(&user_ns, &deleted_urls)
-        .await
-        .into_iter()
-        .map(|book| book.book_url)
-        .collect::<Vec<_>>();
-    crate::api::commands::book::cancel_cache_tasks_for_books(&cache_task_books);
     state
         .book_service
         .delete_caches_for_sources(&user_ns, &deleted_urls)

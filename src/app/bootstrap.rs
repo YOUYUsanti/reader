@@ -119,6 +119,12 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
         http.clone(),
         format!("v{}", env!("CARGO_PKG_VERSION")),
     ));
+    tracing::info!(
+        "Reader 启动版本: v{} ({} · {})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("READER_BUILD_SHA").unwrap_or("unknown"),
+        option_env!("READER_BUILD_UTC").unwrap_or("unknown"),
+    );
 
     let state = AppState {
         config: cfg.clone(),
