@@ -50,7 +50,7 @@
         <span>{{ scanProgressText || '正在搜索其他可用书源…' }}</span>
       </div>
       <div v-else-if="!preparedResults.length && !searching" class="csp-empty">
-        暂未找到其他可用书源，可点击右上角「刷新」重搜。
+        {{ streamError || '暂未找到其他可用书源，可点击右上角「刷新」重搜。' }}
       </div>
 
       <div v-else class="csp-list">
@@ -195,6 +195,7 @@ const probeDoneCount = ref(0)
 const probeTotalCount = ref(0)
 const probeRecords = ref<Map<string, SmartProbeRecord>>(new Map())
 const scanProgress = ref<SourceSwitchProgress | null>(null)
+const streamError = ref('')
 let probeAbort: AbortController | null = null
 let probeSeq = 0
 let sse: SseLike | null = null
@@ -372,7 +373,16 @@ function openStream(mode: 'initial' | 'more', refresh = false) {
       if (typeof parsed.lastIndex === 'number') lastIndex.value = parsed.lastIndex
       return
     }
-    if (parsed.books.length) mergeCandidates(parsed.books)
+    if (parsed.books.length) {
+      mergeCandidates(parsed.books)
+      const partial = mergeForCommit(cachedBefore, results.value, false, mergeSourceCandidates)
+      if (partial.length > 0) {
+        sourceCandidateCache.set(cacheKey(), sourceCatalogSignatureOf(sourceStore.sources), partial, false)
+      }
+      if (!selectedCandidate.value && preparedResults.value.length) {
+        selectedCandidate.value = preparedResults.value[0].book
+      }
+    }
     if (typeof parsed.lastIndex === 'number') lastIndex.value = parsed.lastIndex
     if (typeof parsed.hasMore === 'boolean') hasMoreSources.value = parsed.hasMore
   }
@@ -396,6 +406,7 @@ function openStream(mode: 'initial' | 'more', refresh = false) {
 
   stream.onerror = () => {
     if (sse !== stream) return
+    streamError.value = '搜索连接异常中断，可点击右上角「刷新」重试。'
     searching.value = false
     loadingMore.value = false
     closeStream()
@@ -487,6 +498,7 @@ function startSearch(refresh = false) {
   searching.value = true
   loadingMore.value = false
   scanProgress.value = null
+  streamError.value = ''
   results.value = []
   lastIndex.value = -1
   hasMoreSources.value = false
@@ -501,6 +513,7 @@ function loadMore() {
   if (searching.value || loadingMore.value || !hasMoreSources.value) return
   loadingMore.value = true
   searching.value = true
+  streamError.value = ''
   openStream('more', false)
 }
 
@@ -508,6 +521,16 @@ function stopSearch() {
   closeStream()
   searching.value = false
   loadingMore.value = false
+  if (results.value.length > 0) {
+    const cachedBefore = sourceCandidateCache.get(cacheKey())?.books ?? []
+    const partial = mergeForCommit(cachedBefore, results.value, false, mergeSourceCandidates)
+    if (partial.length > 0) {
+      sourceCandidateCache.set(cacheKey(), sourceCatalogSignatureOf(sourceStore.sources), partial, false)
+    }
+  }
+  if (!selectedCandidate.value && preparedResults.value.length) {
+    selectedCandidate.value = preparedResults.value[0].book
+  }
 }
 
 function confirmSwitch() {

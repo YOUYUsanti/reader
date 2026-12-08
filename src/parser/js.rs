@@ -74,7 +74,7 @@ static JS_STORE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(
 static JS_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JS_DEFAULT_HTTP: OnceLock<HttpClient> = OnceLock::new();
 static JS_FALLBACK_HTTP: Lazy<HttpClient> = Lazy::new(|| HttpClient::new(30, None).expect("JS HTTP client"));
-static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("JS HTTP runtime"));
+static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().expect("JS HTTP runtime"));
 /// 组装好的 jsLib 源码, 按 jsLib 文本 md5 缓存; `Some(Instant)` 表示含下载失败项, 到期后重试。
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, (String, Option<Instant>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -134,7 +134,8 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         // jsLib 常托管在与源站同一批小站上，自签名/过期证书很常见。
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
         .build()
         .expect("failed to build JS HTTP client")
 });
@@ -5051,7 +5052,8 @@ const T2S_PAIRS: &str = concat!(
     "鶘鹕鶚鹗鶩鹜鶯莺鶱骞鶴鹤鶻鹘鶼鹣鶿鹚鷂鹞鷓鹧鷗鸥鷙鸷鷚鹨鷥鸶鷦鹪鷯鹩鷲鹫鷳鹇鷴鹇",
     "鷸鹬鷹鹰鷺鹭鸕鸬鸚鹦鸛鹳鸝鹂鸞鸾鹵卤鹹咸鹺鹾鹼硷鹽盐麗丽麥麦麩麸麵面麼麽黃黄黌黉",
     "點点黨党黲黪黴霉黷黩黽黾黿鼋鼇鳌鼉鼍鼕冬鼴鼹齊齐齋斋齏齑齒齿齔龀齙龅齜龇齟龃齠龆",
-    "齡龄齣出齦龈齧啮齪龊齬龉齲龋齷龌龍龙龐庞龔龚龕龛龜龟"
+    "齡龄齣出齦龈齧啮齪龊齬龉齲龋齷龌龍龙龐庞龔龚龕龛龜龟",
+    "屍尸羣群峯峰牀床眞真敎教"
 );
 
 /// 构建繁→简映射（首次调用时解析，之后复用）。

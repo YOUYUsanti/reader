@@ -35,7 +35,7 @@ const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const DELETE_LOCAL_FILE_CONCURRENCY: usize = 8;
 const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 换源扫描单源超时（略紧凑于普通搜索，避免单个慢站拖死整个换源面板）。
-const AVAILABLE_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const AVAILABLE_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// 跨多个并行搜索标签共享的全局并发上限，防止 4~6 个标签同时跑满 24 并发导致资源耗尽。
 const GLOBAL_SEARCH_MAX_CONCURRENCY: usize = 40;
 /// 单个书源站点同时允许的最大搜索并发数，防止多标签同时打爆同一书源触发 429/风控。
@@ -4501,14 +4501,15 @@ pub async fn get_available_book_source_sse(
             return;
         }
 
-        let mut next_index = (last_index_start + 1).max(0) as usize;
+        let start_index = (last_index_start + 1).max(0) as usize;
+        let mut next_index = start_index;
         let mut last_idx = last_index_start;
         let scan_limit = effective_available_result_limit(req.result_limit)
             .min(AVAILABLE_SOURCE_SSE_SCAN_SOFT_LIMIT);
         let mut all_results: Vec<SearchBook> = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         let mut completed = std::collections::BTreeSet::<i32>::new();
-        let mut scanned_count = 0usize;
+        let mut scanned_count = start_index;
         let mut failed_count = 0usize;
         let mut last_progress_at = std::time::Instant::now();
         let mut tasks = JoinSet::new();
@@ -4517,7 +4518,7 @@ pub async fn get_available_book_source_sse(
 
         let _ = on_event.send(serde_json::json!({
             "event": "progress",
-            "scanned": 0usize,
+            "scanned": scanned_count,
             "total": sources.len(),
             "matched": 0usize,
             "failed": 0usize,
@@ -4543,7 +4544,7 @@ pub async fn get_available_book_source_sse(
                 let cancel_flag = cancel_guard.flag();
                 let source_sem = acquire_per_source_semaphore(&source.book_source_url);
                 tasks.spawn(async move {
-                    // 先过全局限流再过单源限流，排队耗时不计入单源 20s 超时。
+                    // 先过全局限流再过单源限流，排队耗时不计入单源 15s 超时。
                     let _global_permit = GLOBAL_SEARCH_SEMAPHORE.clone().acquire_owned().await.ok();
                     let _source_permit = source_sem.acquire_owned().await.ok();
                     if cancel_flag.load(Ordering::Relaxed) {
@@ -4588,7 +4589,7 @@ pub async fn get_available_book_source_sse(
                                 all_results.push(candidate.clone());
                                 let payload = serde_json::json!({
                                     "event": "data",
-                                    "lastIndex": source_index,
+                                    "lastIndex": last_idx,
                                     "hasMore": next_index < sources.len() || !tasks.is_empty(),
                                     "data": [candidate]
                                 });
@@ -4624,6 +4625,7 @@ pub async fn get_available_book_source_sse(
                     }
                 }
                 Some(Err(err)) => {
+                    scanned_count += 1;
                     search_failed = true;
                     failed_count += 1;
                     tracing::debug!("getAvailableBookSourceSSE task join failed: {:?}", err);
@@ -4631,7 +4633,8 @@ pub async fn get_available_book_source_sse(
                 None => break,
             }
         }
-        if !cancelled && next_index >= sources.len() && completed.len() == sources.len() {
+        let expected_page_count = sources.len().saturating_sub(start_index);
+        if !cancelled && next_index >= sources.len() && completed.len() == expected_page_count {
             last_idx = sources.len() as i32 - 1;
         }
 
@@ -4668,6 +4671,17 @@ pub async fn get_available_book_source_sse(
                     );
                 }
             }
+        }
+
+        if !cancelled {
+            let _ = on_event.send(serde_json::json!({
+                "event": "progress",
+                "scanned": scanned_count.min(sources.len()),
+                "total": sources.len(),
+                "matched": all_results.len(),
+                "failed": failed_count,
+                "lastIndex": final_last_idx,
+            }));
         }
 
         let _ = on_event.send(serde_json::json!({
@@ -5444,6 +5458,26 @@ fn is_source_deprioritized_for_switch(source: &BookSource) -> bool {
     has_bad_tag || uses_webview
 }
 
+const SWITCH_FAST_RESPOND_TIME_MS: i64 = 15_000;
+const SWITCH_UNKNOWN_RESPOND_TIME_MS: i64 = 180_000;
+
+fn normalized_switch_respond_time(source: &BookSource) -> i64 {
+    match source.respond_time {
+        Some(rt) if rt > 0 => rt,
+        _ => SWITCH_UNKNOWN_RESPOND_TIME_MS,
+    }
+}
+
+fn source_switch_priority_tier(source: &BookSource) -> u8 {
+    if is_source_deprioritized_for_switch(source) {
+        return 2;
+    }
+    match source.respond_time {
+        Some(rt) if rt > 0 && rt <= SWITCH_FAST_RESPOND_TIME_MS => 0,
+        _ => 1,
+    }
+}
+
 fn prepare_available_search_sources(sources: Vec<BookSource>, current_origin: &str) -> Vec<BookSource> {
     let current_id = source_identity_url(current_origin);
     let mut filtered: Vec<BookSource> = sources
@@ -5458,20 +5492,25 @@ fn prepare_available_search_sources(sources: Vec<BookSource>, current_origin: &s
         })
         .collect();
 
-    // 让稳定快源与高权重热源优先占据首批槽位；标记受限/需 WebView 的源后置，
-    // 避免一开换源就被 14 个空源或 37 个 WebView 源堵死前排。
+    // 三层分级调度：实测 15s 内快速源优先于陈旧/未测高权重源，受限/需 WebView 源垫底，
+    // 防止高权重但 180s+ 超时的老源抢占第一波并发槽位。
     filtered.sort_by(|a, b| {
-        let a_dep = is_source_deprioritized_for_switch(a);
-        let b_dep = is_source_deprioritized_for_switch(b);
-        a_dep
-            .cmp(&b_dep)
-            .then_with(|| b.weight.unwrap_or(0).cmp(&a.weight.unwrap_or(0)))
+        let a_tier = source_switch_priority_tier(a);
+        let b_tier = source_switch_priority_tier(b);
+        let a_rt = normalized_switch_respond_time(a);
+        let b_rt = normalized_switch_respond_time(b);
+        a_tier
+            .cmp(&b_tier)
             .then_with(|| {
-                let a_rt = a.respond_time.unwrap_or(180_000);
-                let b_rt = b.respond_time.unwrap_or(180_000);
-                let a_norm = if a_rt <= 0 { 180_000 } else { a_rt };
-                let b_norm = if b_rt <= 0 { 180_000 } else { b_rt };
-                a_norm.cmp(&b_norm)
+                if a_tier == 0 {
+                    b.weight
+                        .unwrap_or(0)
+                        .cmp(&a.weight.unwrap_or(0))
+                        .then_with(|| a_rt.cmp(&b_rt))
+                } else {
+                    a_rt.cmp(&b_rt)
+                        .then_with(|| b.weight.unwrap_or(0).cmp(&a.weight.unwrap_or(0)))
+                }
             })
             .then_with(|| a.custom_order.unwrap_or(0).cmp(&b.custom_order.unwrap_or(0)))
             .then_with(|| a.book_source_name.cmp(&b.book_source_name))
@@ -6441,6 +6480,43 @@ mod tests {
         assert_eq!(prepared.len(), 2);
         assert_eq!(prepared[0].book_source_url, "https://hot.example");
         assert_eq!(prepared[1].book_source_url, "https://bad.example");
+    }
+
+    #[test]
+    fn prepare_available_search_sources_ranks_fast_sources_ahead_of_stale_high_weight_sources() {
+        let s_stale_high_weight = BookSource {
+            book_source_url: "https://stale-heavy.example".to_string(),
+            book_source_name: "StaleHeavy".to_string(),
+            weight: Some(50),
+            respond_time: Some(180_000),
+            search_url: Some("https://stale-heavy.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let s_fast_low_weight = BookSource {
+            book_source_url: "https://fast-light.example".to_string(),
+            book_source_name: "FastLight".to_string(),
+            weight: Some(1),
+            respond_time: Some(800),
+            search_url: Some("https://fast-light.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let s_deprioritized = BookSource {
+            book_source_url: "https://captcha.example".to_string(),
+            book_source_name: "Captcha".to_string(),
+            book_source_group: Some("人机验证".to_string()),
+            weight: Some(999),
+            respond_time: Some(500),
+            search_url: Some("https://captcha.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let prepared = prepare_available_search_sources(
+            vec![s_stale_high_weight, s_fast_low_weight, s_deprioritized],
+            "https://current.example/",
+        );
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(prepared[0].book_source_url, "https://fast-light.example");
+        assert_eq!(prepared[1].book_source_url, "https://stale-heavy.example");
+        assert_eq!(prepared[2].book_source_url, "https://captcha.example");
     }
 
     /// 空串/纯空白的 `tocUrl` 必须按"没有提供"处理。
