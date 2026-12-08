@@ -470,8 +470,8 @@
     </div>
     <GroupManagerModal v-model="showGroupManager" />
 
-    <CacheLibraryModal v-model="showCacheManager" />
-    <ExportBookModal v-model="showExportModal" />
+    <CacheLibraryModal v-model="showCacheManager" :initial-book-url="cacheManagerInitialBookUrl" />
+    <ExportBookModal v-model="showExportModal" @open-cache-manager="openCacheManagerForBook" />
   </div>
 </template>
 
@@ -600,7 +600,18 @@ const groupTargetBookUrl = ref('')
 const groupSaving = ref(false)
 const showGroupManager = ref(false)
 const showCacheManager = ref(false)
+const cacheManagerInitialBookUrl = ref('')
 const showExportModal = ref(false)
+
+function openCacheManagerForBook(bookUrl: string) {
+  showExportModal.value = false
+  cacheManagerInitialBookUrl.value = bookUrl
+  showCacheManager.value = true
+}
+
+watch(showCacheManager, (visible) => {
+  if (!visible) cacheManagerInitialBookUrl.value = ''
+})
 const selectedBook = ref<Book | SearchBook | null>(null)
 /** 本次打开详情弹窗是否直接进入编辑态(书架右键「编辑信息」)。 */
 const openDetailInEdit = ref(false)

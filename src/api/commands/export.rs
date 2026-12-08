@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::ipc::Channel;
 use tauri_plugin_dialog::DialogExt;
@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::api::commands::book::{
     classify_cache_error, normalized_url_arg, resolve_book_source, CacheCancellationGuard,
-    CacheCircuitBreaker, CacheFailureKind,
+    CacheCircuitBreaker, CacheFailureKind, CacheStopReason,
 };
 use crate::api::commands::window::TopmostRestoreGuard;
 use crate::api::AppState;
@@ -35,6 +35,9 @@ const EXPORT_CANCELLED_MSG: &str = "导出已取消";
 const EXPORT_CANCEL_REQUEST_TTL: Duration = Duration::from_secs(60);
 const EXPORT_TOC_TIMEOUT: Duration = Duration::from_secs(90);
 const EXPORT_CHAPTER_TIMEOUT: Duration = Duration::from_secs(45);
+const PROBE_TOC_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_CHAPTER_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_MIN_VALID_CHARS: usize = 80;
 
 const COMMIT_STATE_RUNNING: u8 = 0;
 const COMMIT_STATE_COMMITTING: u8 = 1;
@@ -607,24 +610,18 @@ pub async fn export_books_sse(
                     }));
                 }
                 Err(err) => {
-                    let msg = err.to_string();
-                    // 用户取消静默退出, 其它失败逐书可见。
+                    let raw_msg = err.raw_error_string();
+                    // 用户取消静默退出, 其它失败逐书可见并附带结构化停因。
                     let is_cancel = cancel_token.is_cancelled()
-                        || msg.contains(EXPORT_CANCELLED_MSG)
-                        || msg.contains(CANCELLED_ERR)
-                        || msg.contains("操作已取消");
+                        || raw_msg.contains(EXPORT_CANCELLED_MSG)
+                        || raw_msg.contains(CANCELLED_ERR)
+                        || raw_msg.contains("操作已取消");
                     if is_cancel {
                         cancelled = true;
                         break;
                     }
                     failed += 1;
-                    let _ = on_event_clone.send(json!({
-                        "event": "book_failed",
-                        "bookIndex": book_index,
-                        "bookName": book_name,
-                        "error": msg,
-                        "cancelled": false,
-                    }));
+                    let _ = on_event_clone.send(build_book_failed_payload(book_index, book, &err));
                 }
             }
         }
@@ -647,11 +644,110 @@ pub async fn export_books_sse(
 const EXPORT_CONCURRENCY: usize = 16;
 const EXPORT_ONLINE_CONCURRENCY: usize = 8;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportCircuitStop {
+    stop_reason: CacheStopReason,
+    circuit_reason: String,
+}
+
+#[derive(Debug)]
+enum ExportOneError {
+    CircuitOpen {
+        stop_reason: CacheStopReason,
+        circuit_reason: String,
+        cached_chapters: usize,
+        message: String,
+    },
+    Other(AppError),
+}
+
+impl From<AppError> for ExportOneError {
+    fn from(err: AppError) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl ExportOneError {
+    fn raw_error_string(&self) -> String {
+        match self {
+            Self::CircuitOpen { message, .. } => message.clone(),
+            Self::Other(err) => err.to_string(),
+        }
+    }
+}
+
+fn clean_export_error_message(err: &AppError) -> String {
+    match err {
+        AppError::BadRequest(msg) | AppError::NotFound(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn classify_other_export_error(err: &AppError) -> (Option<CacheStopReason>, Option<String>) {
+    match classify_cache_error(err) {
+        CacheFailureKind::RateLimited { retry_after } => {
+            let suffix = retry_after
+                .as_deref()
+                .map(|val| format!("（建议等待 {val}）"))
+                .unwrap_or_default();
+            (
+                Some(CacheStopReason::CircuitOpen),
+                Some(format!("检测到书源限流 (HTTP 429){suffix}，已自动停止")),
+            )
+        }
+        CacheFailureKind::AuthRequired => (
+            Some(CacheStopReason::CircuitOpen),
+            Some("检测到书源访问受限或需登录 (HTTP 401/403)，已自动停止".to_string()),
+        ),
+        CacheFailureKind::LocalIo => (
+            Some(CacheStopReason::LocalError),
+            Some("本地磁盘写入失败，已自动停止，请检查磁盘空间或文件权限".to_string()),
+        ),
+        _ => (None, None),
+    }
+}
+
+fn build_book_failed_payload(book_index: usize, book: &Book, err: &ExportOneError) -> Value {
+    match err {
+        ExportOneError::CircuitOpen {
+            stop_reason,
+            circuit_reason,
+            cached_chapters,
+            message,
+        } => json!({
+            "event": "book_failed",
+            "bookIndex": book_index,
+            "bookName": book.name,
+            "bookUrl": book.book_url,
+            "origin": book.origin,
+            "error": message,
+            "stopReason": stop_reason.as_str(),
+            "circuitReason": circuit_reason,
+            "cachedChapters": cached_chapters,
+            "cancelled": false,
+        }),
+        ExportOneError::Other(app_err) => {
+            let (stop_reason, circuit_reason) = classify_other_export_error(app_err);
+            json!({
+                "event": "book_failed",
+                "bookIndex": book_index,
+                "bookName": book.name,
+                "bookUrl": book.book_url,
+                "origin": book.origin,
+                "error": clean_export_error_message(app_err),
+                "stopReason": stop_reason.map(CacheStopReason::as_str),
+                "circuitReason": circuit_reason,
+                "cancelled": false,
+            })
+        }
+    }
+}
+
 struct OnlineBatchDownloadOutcome {
     succeeded_urls: Vec<String>,
     failed_groups: Vec<(UniqueChapterGroup, String)>,
     downloaded_chapters: usize,
-    circuit_stop_reason: Option<String>,
+    circuit_stop: Option<ExportCircuitStop>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -660,7 +756,7 @@ enum ExportBreakerStep {
     Cancelled,
     Failure {
         reason: String,
-        trip_reason: Option<String>,
+        trip: Option<ExportCircuitStop>,
     },
 }
 
@@ -678,10 +774,15 @@ fn step_export_breaker(
             if kind == CacheFailureKind::Cancelled {
                 return ExportBreakerStep::Cancelled;
             }
-            let trip_reason = breaker.record_failure(&kind).map(|(_, msg)| msg);
+            let trip = breaker
+                .record_failure(&kind)
+                .map(|(stop_reason, circuit_reason)| ExportCircuitStop {
+                    stop_reason,
+                    circuit_reason,
+                });
             ExportBreakerStep::Failure {
                 reason: err.to_string(),
-                trip_reason,
+                trip,
             }
         }
     }
@@ -710,11 +811,11 @@ fn merge_retry_failed_groups(
 fn should_abort_batch_as_cancelled(
     export_cancelled: bool,
     external_cancelled: bool,
-    circuit_stop_reason: &Option<String>,
+    circuit_stop: &Option<ExportCircuitStop>,
     cancel_flag_set: bool,
 ) -> bool {
     export_cancelled
-        || (circuit_stop_reason.is_none() && (external_cancelled || cancel_flag_set))
+        || (circuit_stop.is_none() && (external_cancelled || cancel_flag_set))
 }
 
 /// 按唯一 URL 并发下载一批缺失在线章节并写入本地缓存，再回填该 URL 对应的全部目录槽位；
@@ -747,7 +848,7 @@ async fn download_online_chapters_batch(
     let mut succeeded_urls = Vec::new();
     let mut failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
     let mut breaker = CacheCircuitBreaker::default();
-    let mut circuit_stop_reason: Option<String> = None;
+    let mut circuit_stop: Option<ExportCircuitStop> = None;
     let mut external_cancelled = false;
     let mut user_cancelled = cancel.is_cancelled();
     let is_retry = stage == "retrying";
@@ -761,7 +862,7 @@ async fn download_online_chapters_batch(
         ));
     }
 
-    while (circuit_stop_reason.is_none()
+    while (circuit_stop.is_none()
         && !user_cancelled
         && !external_cancelled
         && next_pos < target_groups.len())
@@ -772,14 +873,14 @@ async fn download_online_chapters_batch(
             cancel_signal.store(true, Ordering::SeqCst);
         }
         if !external_cancelled
-            && circuit_stop_reason.is_none()
+            && circuit_stop.is_none()
             && !user_cancelled
             && cancel_signal.load(Ordering::Acquire)
         {
             external_cancelled = true;
         }
 
-        while circuit_stop_reason.is_none()
+        while circuit_stop.is_none()
             && !user_cancelled
             && !external_cancelled
             && tasks.len() < EXPORT_ONLINE_CONCURRENCY
@@ -842,7 +943,7 @@ async fn download_online_chapters_batch(
                 joined = tasks.join_next() => match joined {
                     Some(Ok(r)) => r,
                     Some(Err(join_err)) => {
-                        if circuit_stop_reason.is_none() && !external_cancelled {
+                        if circuit_stop.is_none() && !external_cancelled {
                             completed_chapters += 1;
                         }
                         tracing::warn!("export chapter download task join error: {join_err}");
@@ -872,12 +973,12 @@ async fn download_online_chapters_batch(
             ExportBreakerStep::Cancelled => {
                 if !user_cancelled && cancel.is_cancelled() {
                     user_cancelled = true;
-                } else if circuit_stop_reason.is_none() && !user_cancelled {
+                } else if circuit_stop.is_none() && !user_cancelled {
                     external_cancelled = true;
                 }
                 continue;
             }
-            ExportBreakerStep::Failure { reason, trip_reason } => {
+            ExportBreakerStep::Failure { reason, trip } => {
                 if !user_cancelled && cancel.is_cancelled() {
                     user_cancelled = true;
                     cancel_signal.store(true, Ordering::SeqCst);
@@ -891,9 +992,9 @@ async fn download_online_chapters_batch(
                 );
                 failed_chapter_count += slot_count;
                 failed_groups.push((group.clone(), reason));
-                if circuit_stop_reason.is_none() && !user_cancelled && !external_cancelled {
-                    if let Some(msg) = trip_reason {
-                        circuit_stop_reason = Some(msg);
+                if circuit_stop.is_none() && !user_cancelled && !external_cancelled {
+                    if let Some(stop) = trip {
+                        circuit_stop = Some(stop);
                         cancel_signal.store(true, Ordering::SeqCst);
                     }
                 }
@@ -923,7 +1024,7 @@ async fn download_online_chapters_batch(
     if should_abort_batch_as_cancelled(
         user_cancelled || cancel.is_cancelled(),
         external_cancelled,
-        &circuit_stop_reason,
+        &circuit_stop,
         cancel_signal.load(Ordering::Acquire),
     ) {
         return Err((
@@ -936,7 +1037,7 @@ async fn download_online_chapters_batch(
         succeeded_urls,
         failed_groups,
         downloaded_chapters,
-        circuit_stop_reason,
+        circuit_stop,
     })
 }
 
@@ -952,9 +1053,9 @@ async fn export_one(
     on_event: &Channel<Value>,
     book_index: usize,
     cancel: &ExportCancelToken,
-) -> Result<ExportBookResult, AppError> {
+) -> Result<ExportBookResult, ExportOneError> {
     if cancel.is_cancelled() {
-        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
     }
 
     // 显式推送目录解析阶段 ACK，让前端显示后端真实阶段而非猜测文案。
@@ -973,7 +1074,7 @@ async fn export_one(
     // 1. 解析章节目录与内容获取方式（支持中途取消立刻唤醒 + 超时兜底；纯缓存模式优先离线读本地清单）。
     let (all_chapters, fetcher) = tokio::select! {
         _ = cancel.wait_cancelled() => {
-            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
         }
         res = tokio::time::timeout(
             EXPORT_TOC_TIMEOUT,
@@ -985,13 +1086,13 @@ async fn export_one(
                     return Err(AppError::BadRequest(format!(
                         "解析目录超时（超过 {} 秒），请检查书源或网络后重试",
                         EXPORT_TOC_TIMEOUT.as_secs()
-                    )));
+                    )).into());
                 }
             }
         }
     };
     if cancel.is_cancelled() {
-        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
     }
 
     // 在线书同步一次完整目录到缓存清单，保证导出补下的章节与「缓存管理」完全互通。
@@ -1004,7 +1105,7 @@ async fn export_one(
             tracing::warn!("export rebuild_cache_manifest failed: {err}");
         }
         if cancel.is_cancelled() {
-            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
         }
     }
 
@@ -1014,7 +1115,7 @@ async fn export_one(
         let indices = parse_chapter_ranges(chapter_range, all_chapters.len())
             .map_err(AppError::BadRequest)?;
         if indices.is_empty() {
-            return Err(AppError::BadRequest("自定义章节为空".to_string()));
+            return Err(AppError::BadRequest("自定义章节为空".to_string()).into());
         }
         indices
             .into_iter()
@@ -1022,7 +1123,7 @@ async fn export_one(
             .collect()
     };
     if chapters.is_empty() {
-        return Err(AppError::BadRequest("该书无章节, 无法导出".to_string()));
+        return Err(AppError::BadRequest("该书无章节, 无法导出".to_string()).into());
     }
 
     let total = chapters.len();
@@ -1043,7 +1144,7 @@ async fn export_one(
             if exportable_total == 0 {
                 return Err(AppError::BadRequest(
                     "所选范围内没有可导出的正文章节".to_string(),
-                ));
+                ).into());
             }
             let cached_set: HashSet<String> = state
                 .book_service
@@ -1110,20 +1211,20 @@ async fn export_one(
                             .book_service
                             .clear_chapter_cache_failures(user_ns, &book.book_url, &partial_ok)
                             .await;
-                        return Err(err);
+                        return Err(err.into());
                     }
                 };
                 all_succeeded_urls.extend(pass1.succeeded_urls);
                 downloaded_chapters += pass1.downloaded_chapters;
                 let mut final_failed_groups = pass1.failed_groups;
-                let mut circuit_stop_reason = pass1.circuit_stop_reason;
+                let mut circuit_stop = pass1.circuit_stop;
 
                 // 2b. 仅在未触发智能熔断且首轮存在部分成功或小批量时做一次补漏重试。
                 let pass1_failed_chapters: usize = final_failed_groups
                     .iter()
                     .map(|(g, _)| g.indices.len())
                     .sum();
-                if circuit_stop_reason.is_none()
+                if circuit_stop.is_none()
                     && !cancel.is_cancelled()
                     && should_retry_failed_chapters(pass1_failed_chapters, missing_total)
                 {
@@ -1150,7 +1251,7 @@ async fn export_one(
                                 .book_service
                                 .clear_chapter_cache_failures(user_ns, &book.book_url, &all_succeeded_urls)
                                 .await;
-                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                         }
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
@@ -1187,7 +1288,7 @@ async fn export_one(
                                     &all_succeeded_urls,
                                 )
                                 .await;
-                            return Err(err);
+                            return Err(err.into());
                         }
                     };
                     all_succeeded_urls.extend(pass2.succeeded_urls.iter().cloned());
@@ -1197,8 +1298,8 @@ async fn export_one(
                         &pass2.succeeded_urls,
                         pass2.failed_groups,
                     );
-                    if pass2.circuit_stop_reason.is_some() {
-                        circuit_stop_reason = pass2.circuit_stop_reason;
+                    if pass2.circuit_stop.is_some() {
+                        circuit_stop = pass2.circuit_stop;
                     }
                 }
 
@@ -1227,11 +1328,25 @@ async fn export_one(
                     .await;
                 drop(book_cache_guard);
 
-                if let Some(reason) = circuit_stop_reason {
-                    return Err(AppError::BadRequest(format!(
-                        "导出自动下载已熔断停止：{reason}。已保留本地 {} 章缓存未丢失；请前往「缓存管理」换书源，或取消勾选「导出前自动下载未缓存章节」仅导出已缓存章节",
-                        cached_chapters + downloaded_chapters
-                    )));
+                if let Some(stop) = circuit_stop {
+                    let preserved = cached_chapters + downloaded_chapters;
+                    let message = if stop.stop_reason == CacheStopReason::LocalError {
+                        format!(
+                            "导出自动下载已停止：{}。已保留本地 {preserved} 章缓存未丢失",
+                            stop.circuit_reason
+                        )
+                    } else {
+                        format!(
+                            "导出自动下载已熔断停止：{}。已保留本地 {preserved} 章缓存未丢失；可直接换书源重导，或仅导出已缓存章节",
+                            stop.circuit_reason
+                        )
+                    };
+                    return Err(ExportOneError::CircuitOpen {
+                        stop_reason: stop.stop_reason,
+                        circuit_reason: stop.circuit_reason,
+                        cached_chapters: preserved,
+                        message,
+                    });
                 }
 
                 for (group, _) in &final_failed_groups {
@@ -1277,7 +1392,7 @@ async fn export_one(
 
                 for (step, &ci) in partition.cached_indices.iter().enumerate() {
                     if cancel.is_cancelled() {
-                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                     }
                     let ch = &chapters[ci];
                     let content_res = match tokio::time::timeout(
@@ -1304,7 +1419,7 @@ async fn export_one(
                             if cancel.is_cancelled() {
                                 return Err(AppError::BadRequest(
                                     EXPORT_CANCELLED_MSG.to_string(),
-                                ));
+                                ).into());
                             }
                             failed_chapters += 1;
                             tracing::debug!(
@@ -1345,7 +1460,7 @@ async fn export_one(
             if failed_chapters >= exportable_total {
                 return Err(AppError::BadRequest(format!(
                     "全部 {exportable_total} 章正文下载失败，未写入空文件，请检查书源或网络"
-                )));
+                )).into());
             }
         }
         Fetcher::OnlineCacheOnly => {
@@ -1359,7 +1474,7 @@ async fn export_one(
             if exportable_total == 0 {
                 return Err(AppError::BadRequest(
                     "所选范围内没有可导出的正文章节".to_string(),
-                ));
+                ).into());
             }
             let cached_set: HashSet<String> = state
                 .book_service
@@ -1374,7 +1489,7 @@ async fn export_one(
                 return Err(AppError::BadRequest(
                     "该书暂无本地已下载章节，请开启「导出前自动下载未缓存章节」后再试"
                         .to_string(),
-                ));
+                ).into());
             }
             let cached_total = partition.cached_indices.len();
             let _ = on_event.send(json!({
@@ -1393,7 +1508,7 @@ async fn export_one(
             let mut loaded_cached = 0usize;
             for (step, &ci) in partition.cached_indices.iter().enumerate() {
                 if cancel.is_cancelled() {
-                    return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                    return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                 }
                 let ch = &chapters[ci];
                 match state
@@ -1436,7 +1551,7 @@ async fn export_one(
                 return Err(AppError::BadRequest(
                     "本地已缓存章节为空，未写入空文件，请开启「导出前自动下载未缓存章节」后再试"
                         .to_string(),
-                ));
+                ).into());
             }
         }
         Fetcher::LocalTxt | Fetcher::LocalEpub => {
@@ -1456,7 +1571,7 @@ async fn export_one(
             while next_ci < chapters.len() || !tasks.is_empty() {
                 if cancel.is_cancelled() {
                     tasks.abort_all();
-                    return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                    return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                 }
                 while tasks.len() < EXPORT_CONCURRENCY && next_ci < chapters.len() {
                     let ch = &chapters[next_ci];
@@ -1490,7 +1605,7 @@ async fn export_one(
                 let res = tokio::select! {
                     _ = cancel.wait_cancelled() => {
                         tasks.abort_all();
-                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                     }
                     joined = tasks.join_next() => match joined {
                         Some(Ok(r)) => r,
@@ -1510,7 +1625,7 @@ async fn export_one(
                     Err(err) => {
                         if cancel.is_cancelled() {
                             tasks.abort_all();
-                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
                         }
                         failed_chapters += 1;
                         tracing::debug!("export local chapter failed (ci={ci}, title={title}): {err}");
@@ -1533,13 +1648,13 @@ async fn export_one(
             if total > 0 && failed_chapters >= total {
                 return Err(AppError::BadRequest(format!(
                     "全部 {total} 章正文读取失败，未写入空文件"
-                )));
+                )).into());
             }
         }
     }
 
     if cancel.is_cancelled() {
-        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
     }
 
     let collected: Vec<(String, String)> = if matches!(fetcher, Fetcher::OnlineCacheOnly) {
@@ -1604,7 +1719,7 @@ async fn export_one(
 
     if !cancel.try_begin_commit() {
         // 取消获胜：drop tmp_guard 自动删除临时文件，不发布正式成品。
-        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()).into());
     }
 
     let folder_owned = folder.to_path_buf();
@@ -1830,6 +1945,275 @@ fn sanitize_file_name(name: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeExportSourceRequest {
+    pub book_url: String,
+    pub book_source_url: String,
+    #[serde(default)]
+    pub sample_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeExportSourceResult {
+    pub reachable: bool,
+    pub chapter_count: usize,
+    pub sampled_count: usize,
+    pub passed_count: usize,
+    pub first_chapter_title: Option<String>,
+    pub last_chapter_title: Option<String>,
+    pub latency_ms: u64,
+    pub sample_chars: usize,
+    pub reason: Option<String>,
+}
+
+/// 挑选候选源正文抽检索引：优先首章 + 中段章（sample_count=3 时再补末章），自动去重保序。
+fn pick_probe_chapter_indices(total: usize, sample_count: usize) -> Vec<usize> {
+    if total == 0 || sample_count == 0 {
+        return Vec::new();
+    }
+    let capped = sample_count.clamp(1, 3);
+    let mut picks = vec![0usize];
+    if capped >= 2 && total > 1 {
+        let mid = total / 2;
+        if !picks.contains(&mid) {
+            picks.push(mid);
+        }
+    }
+    if capped >= 3 && total > 2 {
+        let last = total - 1;
+        if !picks.contains(&last) {
+            picks.push(last);
+        }
+    }
+    picks
+}
+
+/// 校验抽检正文是否有效，拦截空正文、超短占位以及短文本形态的登录/VIP/防盗页。
+fn classify_probed_chapter_text(plain: &str) -> Result<usize, String> {
+    let visible_chars = plain.chars().filter(|c| !c.is_whitespace()).count();
+    if visible_chars == 0 {
+        return Err("正文为空".to_string());
+    }
+    let lower = plain.to_ascii_lowercase();
+    const BLOCK_HINTS: &[&str] = &[
+        "请先登录",
+        "登录后阅读",
+        "登录后查看",
+        "请订阅本章节",
+        "购买vip",
+        "购买本章节",
+        "正在手打中，请稍等片刻",
+        "内容更新后，请重新刷新页面",
+        "访问过于频繁",
+        "请求过于频繁",
+        "just a moment",
+        "access denied",
+    ];
+    if visible_chars < 300 && BLOCK_HINTS.iter().any(|hint| lower.contains(hint)) {
+        return Err("疑似登录/VIP/防盗占位页".to_string());
+    }
+    if visible_chars < PROBE_MIN_VALID_CHARS {
+        return Err(format!("正文过短（仅 {visible_chars} 字，疑似占位或规则失效）"));
+    }
+    Ok(visible_chars)
+}
+
+fn probe_failed_result(started: Instant, reason: String) -> ApiResponse<ProbeExportSourceResult> {
+    ApiResponse::ok(ProbeExportSourceResult {
+        reachable: false,
+        chapter_count: 0,
+        sampled_count: 0,
+        passed_count: 0,
+        first_chapter_title: None,
+        last_chapter_title: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        sample_chars: 0,
+        reason: Some(reason),
+    })
+}
+
+/// 导出换源前的只读候选源探活命令：
+/// - 仅拉取候选详情、纯内存目录并串行抽检 1~2 章正文（严格 reject_non_2xx 且不写盘）；
+/// - 绝不改动书架绑定、绝不读写或污染任何本地缓存目录。
+#[tauri::command]
+pub async fn probe_export_source_candidate(
+    state: tauri::State<'_, AppState>,
+    req: ProbeExportSourceRequest,
+) -> Result<ApiResponse<ProbeExportSourceResult>, AppError> {
+    let started = Instant::now();
+    let user_ns = "default";
+    let Some(book_url) = normalized_url_arg(Some(req.book_url.as_str())) else {
+        return Err(AppError::BadRequest("候选书籍地址不能为空".to_string()));
+    };
+    let Some(source_url) = normalized_url_arg(Some(req.book_source_url.as_str())) else {
+        return Err(AppError::BadRequest("候选书源地址不能为空".to_string()));
+    };
+
+    let source = match resolve_book_source(
+        state.inner(),
+        user_ns,
+        Some(source_url),
+        None,
+        Some(&book_url),
+    )
+    .await
+    {
+        Ok(src) => src,
+        Err(err) => {
+            return Ok(probe_failed_result(
+                started,
+                clean_export_error_message(&err),
+            ));
+        }
+    };
+
+    let toc_url = match tokio::time::timeout(
+        PROBE_TOC_TIMEOUT,
+        state
+            .book_service
+            .get_book_info(user_ns, &source, &book_url),
+    )
+    .await
+    {
+        Ok(Ok(detail)) => repair_encoded_url(
+            detail
+                .toc_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&book_url),
+        ),
+        Ok(Err(err)) => {
+            return Ok(probe_failed_result(
+                started,
+                format!("详情解析失败：{}", clean_export_error_message(&err)),
+            ));
+        }
+        Err(_) => {
+            return Ok(probe_failed_result(
+                started,
+                format!("获取详情超时（>{}s）", PROBE_TOC_TIMEOUT.as_secs()),
+            ));
+        }
+    };
+
+    let chapters = match tokio::time::timeout(
+        PROBE_TOC_TIMEOUT,
+        state
+            .book_service
+            .probe_chapter_list_ephemeral(user_ns, &source, &toc_url, None),
+    )
+    .await
+    {
+        Ok(Ok(list)) => list,
+        Ok(Err(err)) => {
+            return Ok(probe_failed_result(
+                started,
+                format!("目录解析失败：{}", clean_export_error_message(&err)),
+            ));
+        }
+        Err(_) => {
+            return Ok(probe_failed_result(
+                started,
+                format!("目录拉取超时（>{}s）", PROBE_TOC_TIMEOUT.as_secs()),
+            ));
+        }
+    };
+
+    let content_chapters: Vec<&BookChapter> = chapters
+        .iter()
+        .filter(|ch| !ch.is_volume && !ch.url.trim().is_empty())
+        .collect();
+    if content_chapters.is_empty() {
+        return Ok(probe_failed_result(
+            started,
+            "目录为空或无有效正文章节".to_string(),
+        ));
+    }
+
+    let first_chapter_title = content_chapters.first().map(|ch| ch.title.clone());
+    let last_chapter_title = content_chapters.last().map(|ch| ch.title.clone());
+    let sample_limit = req.sample_count.unwrap_or(2).clamp(1, 3);
+    let sample_indices = pick_probe_chapter_indices(content_chapters.len(), sample_limit);
+
+    let mut sampled_count = 0usize;
+    let mut passed_count = 0usize;
+    let mut sample_chars = 0usize;
+    let mut first_failure: Option<String> = None;
+
+    for idx in sample_indices {
+        let ch = content_chapters[idx];
+        sampled_count += 1;
+        let fetch_res = tokio::time::timeout(
+            PROBE_CHAPTER_TIMEOUT,
+            state.book_service.probe_content_strict_ephemeral(
+                user_ns,
+                &book_url,
+                &source,
+                &ch.url,
+                Some(&ch.title),
+                None,
+            ),
+        )
+        .await;
+
+        match fetch_res {
+            Ok(Ok(raw)) => {
+                let plain = crate::export::html_to_plain_text(&raw);
+                match classify_probed_chapter_text(&plain) {
+                    Ok(chars) => {
+                        passed_count += 1;
+                        sample_chars = sample_chars.saturating_add(chars);
+                    }
+                    Err(reason) => {
+                        if first_failure.is_none() {
+                            first_failure = Some(reason);
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                let kind = classify_cache_error(&err);
+                let msg = clean_export_error_message(&err);
+                if first_failure.is_none() {
+                    first_failure = Some(msg);
+                }
+                // 遇 429 限流或 401/403 立即短路，避免对限流站继续补发抽检请求。
+                if matches!(
+                    kind,
+                    CacheFailureKind::RateLimited { .. } | CacheFailureKind::AuthRequired
+                ) {
+                    break;
+                }
+            }
+            Err(_) => {
+                if first_failure.is_none() {
+                    first_failure = Some(format!(
+                        "正文抽检超时（>{}s）",
+                        PROBE_CHAPTER_TIMEOUT.as_secs()
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    let reachable = sampled_count > 0 && passed_count == sampled_count;
+    Ok(ApiResponse::ok(ProbeExportSourceResult {
+        reachable,
+        chapter_count: content_chapters.len(),
+        sampled_count,
+        passed_count,
+        first_chapter_title,
+        last_chapter_title,
+        latency_ms: started.elapsed().as_millis() as u64,
+        sample_chars,
+        reason: if reachable { None } else { first_failure },
+    }))
 }
 
 #[cfg(test)]
@@ -2091,13 +2475,22 @@ mod tests {
                 &mut parse_breaker,
                 &Err(AppError::BadRequest("书源正文解析为空，请检查正文规则".to_string())),
             );
-            assert!(matches!(step, ExportBreakerStep::Failure { trip_reason: None, .. }), "iter {i}");
+            assert!(matches!(step, ExportBreakerStep::Failure { trip: None, .. }), "iter {i}");
         }
         let trip = step_export_breaker(
             &mut parse_breaker,
             &Err(AppError::BadRequest("书源正文解析为空，请检查正文规则".to_string())),
         );
-        assert!(matches!(trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+        assert!(matches!(
+            trip,
+            ExportBreakerStep::Failure {
+                trip: Some(ExportCircuitStop {
+                    stop_reason: CacheStopReason::CircuitOpen,
+                    ..
+                }),
+                ..
+            }
+        ));
 
         // 2) HTTP 429 立即熔断
         let mut rate_breaker = CacheCircuitBreaker::default();
@@ -2105,35 +2498,73 @@ mod tests {
             &mut rate_breaker,
             &Err(AppError::BadRequest("HTTP 429 (Retry-After: 10)".to_string())),
         );
-        assert!(matches!(rate_trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+        assert!(matches!(
+            rate_trip,
+            ExportBreakerStep::Failure {
+                trip: Some(ExportCircuitStop {
+                    stop_reason: CacheStopReason::CircuitOpen,
+                    ..
+                }),
+                ..
+            }
+        ));
 
         // 3) 连续 10 章 404 触发软暂停
         let mut not_found_breaker = CacheCircuitBreaker::default();
         for _ in 0..9 {
             let step = step_export_breaker(&mut not_found_breaker, &Err(AppError::BadRequest("HTTP 404".to_string())));
-            assert!(matches!(step, ExportBreakerStep::Failure { trip_reason: None, .. }));
+            assert!(matches!(step, ExportBreakerStep::Failure { trip: None, .. }));
         }
         let nf_trip = step_export_breaker(&mut not_found_breaker, &Err(AppError::BadRequest("HTTP 404".to_string())));
-        assert!(matches!(nf_trip, ExportBreakerStep::Failure { trip_reason: Some(_), .. }));
+        assert!(matches!(
+            nf_trip,
+            ExportBreakerStep::Failure {
+                trip: Some(ExportCircuitStop {
+                    stop_reason: CacheStopReason::CircuitOpen,
+                    ..
+                }),
+                ..
+            }
+        ));
 
-        // 4) 取消错误不触发熔断
+        // 4) 本地 IO 错误归类为 LocalError（不误导换源）
+        let mut io_breaker = CacheCircuitBreaker::default();
+        let io_trip = step_export_breaker(
+            &mut io_breaker,
+            &Err(AppError::Internal(anyhow::anyhow!("写入本地缓存失败: no space left"))),
+        );
+        assert!(matches!(
+            io_trip,
+            ExportBreakerStep::Failure {
+                trip: Some(ExportCircuitStop {
+                    stop_reason: CacheStopReason::LocalError,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // 5) 取消错误不触发熔断
         let cancelled = step_export_breaker(
             &mut not_found_breaker,
             &Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR))),
         );
         assert_eq!(cancelled, ExportBreakerStep::Cancelled);
 
-        // 5) 书级外部取消（即使非用户 ExportCancelToken）绝不退化为正常完成，内部熔断优先保留熔断原因
+        // 6) 书级外部取消（即使非用户 ExportCancelToken）绝不退化为正常完成，内部熔断优先保留熔断原因
         assert!(should_abort_batch_as_cancelled(false, true, &None, true));
         assert!(should_abort_batch_as_cancelled(false, false, &None, true));
         assert!(!should_abort_batch_as_cancelled(
             false,
             false,
-            &Some("检测到书源限流".to_string()),
+            &Some(ExportCircuitStop {
+                stop_reason: CacheStopReason::CircuitOpen,
+                circuit_reason: "检测到书源限流".to_string(),
+            }),
             true
         ));
 
-        // 6) pass2 中途熔断时保留 pass1 未重试到的失败记录
+        // 7) pass2 中途熔断时保留 pass1 未重试到的失败记录
         let g1 = UniqueChapterGroup {
             url: "u1".into(),
             title: "c1".into(),
@@ -2151,5 +2582,58 @@ mod tests {
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].0.url, "u2");
+    }
+
+    #[test]
+    fn build_book_failed_payload_emits_structured_stop_reason_and_cleans_prefix() {
+        let book = Book {
+            book_url: "https://src-a.example/book/1".to_string(),
+            origin: "https://src-a.example".to_string(),
+            name: "天才俱乐部".to_string(),
+            ..Default::default()
+        };
+
+        let circuit_err = ExportOneError::CircuitOpen {
+            stop_reason: CacheStopReason::CircuitOpen,
+            circuit_reason: "检测到书源限流 (HTTP 429)，已自动停止".to_string(),
+            cached_chapters: 51,
+            message: "导出自动下载已熔断停止：检测到书源限流 (HTTP 429)，已自动停止。已保留本地 51 章缓存未丢失".to_string(),
+        };
+        let payload = build_book_failed_payload(0, &book, &circuit_err);
+        assert_eq!(payload["event"], "book_failed");
+        assert_eq!(payload["bookUrl"], "https://src-a.example/book/1");
+        assert_eq!(payload["origin"], "https://src-a.example");
+        assert_eq!(payload["stopReason"], "circuit_open");
+        assert_eq!(payload["cachedChapters"], 51);
+        assert!(!payload["error"].as_str().unwrap().starts_with("bad request:"));
+
+        // 拉目录阶段遭遇 429 也会带出结构化 circuit_open，且去掉 bad request 前缀
+        let toc_429 = ExportOneError::Other(AppError::BadRequest("HTTP 429".to_string()));
+        let toc_payload = build_book_failed_payload(1, &book, &toc_429);
+        assert_eq!(toc_payload["stopReason"], "circuit_open");
+        assert_eq!(toc_payload["error"], "HTTP 429");
+
+        // 普通错误不误标为熔断
+        let plain_err = ExportOneError::Other(AppError::BadRequest("该书无章节, 无法导出".to_string()));
+        let plain_payload = build_book_failed_payload(2, &book, &plain_err);
+        assert!(plain_payload["stopReason"].is_null());
+        assert_eq!(plain_payload["error"], "该书无章节, 无法导出");
+    }
+
+    #[test]
+    fn probe_helpers_pick_indices_and_reject_placeholder_content() {
+        assert_eq!(pick_probe_chapter_indices(0, 2), Vec::<usize>::new());
+        assert_eq!(pick_probe_chapter_indices(1, 2), vec![0]);
+        assert_eq!(pick_probe_chapter_indices(582, 2), vec![0, 291]);
+        assert_eq!(pick_probe_chapter_indices(582, 3), vec![0, 291, 581]);
+
+        assert!(classify_probed_chapter_text("   \n\t ").is_err());
+        assert!(classify_probed_chapter_text("太短了").is_err());
+        let login_gate = "请先登录后阅读完整章节，否则无法继续观看。".repeat(3);
+        assert!(classify_probed_chapter_text(&login_gate).is_err());
+
+        let normal_body = "林弦推开实验室的大门，屏幕上跳动着奇异的倒计时数字。".repeat(8);
+        let chars = classify_probed_chapter_text(&normal_body).expect("normal text should pass");
+        assert!(chars >= PROBE_MIN_VALID_CHARS);
     }
 }

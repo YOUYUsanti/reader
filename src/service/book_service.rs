@@ -2414,6 +2414,23 @@ impl BookService {
         Ok(chapters)
     }
 
+    /// 纯只读目录探活：强制走远端拉取目录且不读写目录缓存，避免探测候选书源时污染任何本地缓存。
+    pub async fn probe_chapter_list_ephemeral(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Vec<BookChapter>, AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
+        let (chapters, _) = self
+            .get_chapter_list_with_pagination(user_ns, source, toc_url, cancel)
+            .await?;
+        Ok(chapters)
+    }
+
     pub async fn get_chapter_list_with_cache(
         &self,
         user_ns: &str,
@@ -2940,6 +2957,7 @@ impl BookService {
             cancel,
             false,
             None,
+            true,
         )
         .await
     }
@@ -2964,6 +2982,34 @@ impl BookService {
             cancel,
             true,
             commit_lock,
+            true,
+        )
+        .await
+    }
+
+    /// 纯只读正文探活：强制联网、拒绝非 2xx（含 429/403）且绝不写入磁盘缓存，
+    /// 避免换源前探测候选源（包括同 URL 换规则）时污染现有缓存目录。
+    pub async fn probe_content_strict_ephemeral(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        chapter_title: Option<&str>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<String, AppError> {
+        self.get_content_inner(
+            user_ns,
+            book_url,
+            source,
+            chapter_url,
+            chapter_title,
+            true,
+            None,
+            cancel,
+            true,
+            None,
+            false,
         )
         .await
     }
@@ -2995,14 +3041,16 @@ impl BookService {
             None,
             false,
             None,
+            true,
         )
         .await
     }
 
     /// 统一实现。`ignore_cache` 为真时跳过缓存命中检查，抓取成功后覆盖旧正文。
-    /// `reject_non_2xx` 为真时（批量缓存链路），末次仍非 2xx 直接拒收而不交给解析层，
+    /// `reject_non_2xx` 为真时（批量缓存与探活链路），末次仍非 2xx 直接拒收而不交给解析层，
     /// 避免 403/429 风控页被规则抽出文本写入本地缓存，同时把精确 HTTP 状态交给熔断器。
     /// `commit_lock` 用于与任务终态屏障同步：写盘前在锁内复核取消状态，防止已停任务回写。
+    /// `write_cache` 为假时仅返回正文而不落盘（用于候选书源只读探活）。
     #[allow(clippy::too_many_arguments)]
     async fn get_content_inner(
         &self,
@@ -3016,6 +3064,7 @@ impl BookService {
         cancel: Option<&CancelSignal>,
         reject_non_2xx: bool,
         commit_lock: Option<&Arc<Mutex<()>>>,
+        write_cache: bool,
     ) -> Result<String, AppError> {
         const MAX_CONTENT_PAGES: usize = 100;
         if is_cancelled(cancel) {
@@ -3139,7 +3188,7 @@ impl BookService {
         // 阅读页会统一渲染章节标题；书源正文若自带开头标题会重复显示。
         // 与 Legado 的“去除重复标题”对应，只剥离开头第一个标题块。
         all_content = strip_leading_content_title(&all_content, chapter_title);
-        if !all_content.is_empty() {
+        if write_cache && !all_content.is_empty() {
             if is_cancelled(cancel) {
                 return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
             }
@@ -4593,6 +4642,7 @@ impl BookService {
                 cancel,
                 true,
                 commit_lock,
+                true,
             )
             .await?;
         if content.trim().is_empty()
@@ -4641,6 +4691,7 @@ impl BookService {
                 cancel,
                 true,
                 commit_lock,
+                true,
             )
             .await?;
         if content.trim().is_empty()

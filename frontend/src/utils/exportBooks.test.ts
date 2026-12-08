@@ -1,20 +1,26 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildFromCurrentProgressRange,
+  buildSwitchedPendingRetryRanges,
   calcExportProgressPercent,
   estimateBookChapterSelection,
   formatBookCacheBadge,
   formatExportCompletionMessage,
   formatExportSummary,
+  isRecoverableExportSourceError,
   isValidChapterRange,
+  migrateExportStateAfterSourceSwitch,
+  normalizeExportFailedPayload,
   normalizePickedExportFolder,
   parseChapterRangeSegments,
   pruneChapterRanges,
   resolveExportProgressHint,
   resolveExportStageTitle,
+  resolveFailedBookCachedCount,
   selectVisibleOrAllBooks,
   summarizeSelectedCacheNeeds,
   toggleBookSelection,
+  updateSwitchedPendingBooksForBatch,
   validateExportRanges,
 } from './exportBooks'
 
@@ -287,5 +293,106 @@ describe('cache badges, auto-download summary & stage titles', () => {
         failedChapters: 3,
       }),
     ).toBe('重试补漏 · 第4章 珂珂（3 章失败）')
+  })
+
+  it('结构化解析 book_failed 载荷并严格判定可换源条件（绝不按文案猜 429）', () => {
+    const rateLimited = normalizeExportFailedPayload(
+      {
+        bookName: '天才俱乐部',
+        bookUrl: 'https://src-a/book/1',
+        origin: 'https://src-a',
+        error: '导出自动下载已熔断停止：检测到书源限流 (HTTP 429)',
+        stopReason: 'circuit_open',
+        circuitReason: '检测到书源限流 (HTTP 429)，已自动停止',
+        cachedChapters: 51,
+      },
+      null,
+    )
+    expect(rateLimited.stopReason).toBe('circuit_open')
+    expect(rateLimited.cachedChapters).toBe(51)
+    expect(isRecoverableExportSourceError(rateLimited, true)).toBe(true)
+    expect(isRecoverableExportSourceError(rateLimited, false)).toBe(false)
+
+    // 本地磁盘错误不误导换源
+    const localIo = normalizeExportFailedPayload({
+      bookName: '天才俱乐部',
+      bookUrl: 'https://src-a/book/1',
+      origin: 'https://src-a',
+      error: '本地磁盘已满',
+      stopReason: 'local_error',
+    })
+    expect(isRecoverableExportSourceError(localIo, true)).toBe(false)
+
+    // 即使文案包含 "HTTP 429"，缺乏结构化 stopReason 也不靠字符串匹配点亮换源
+    const stringOnly = normalizeExportFailedPayload({
+      bookName: '天才俱乐部',
+      bookUrl: 'https://src-a/book/1',
+      origin: 'https://src-a',
+      error: 'HTTP 429',
+      stopReason: null,
+    })
+    expect(isRecoverableExportSourceError(stringOnly, true)).toBe(false)
+
+    // 本地书籍永不提供换源
+    const localBookErr = normalizeExportFailedPayload({
+      bookName: '本地书',
+      bookUrl: 'local-txt:1',
+      origin: 'local-txt',
+      error: '异常',
+      stopReason: 'circuit_open',
+    })
+    expect(isRecoverableExportSourceError(localBookErr, true)).toBe(false)
+
+    // 已缓存章数优先取后端熔断返回，缺省回退 cacheOverview
+    expect(resolveFailedBookCachedCount(rateLimited, { cachedChapterCount: 10, totalChapterCount: 582 })).toBe(51)
+    expect(resolveFailedBookCachedCount(localIo, { cachedChapterCount: 39, totalChapterCount: 582 })).toBe(39)
+  })
+
+  it('原地换源后将选中集与章节范围从旧 URL 平滑迁到新 URL 且保留其他已选书', () => {
+    const migrated = migrateExportStateAfterSourceSwitch({
+      selectedUrls: new Set(['https://old/b1', 'https://other/b2']),
+      chapterRanges: {
+        'https://old/b1': '1-100',
+        'https://other/b2': '5-',
+      },
+      oldBookUrl: 'https://old/b1',
+      newBookUrl: 'https://new/b9',
+    })
+    expect([...migrated.selectedUrls]).toEqual(['https://other/b2', 'https://new/b9'])
+    expect(migrated.chapterRanges).toEqual({
+      'https://other/b2': '5-',
+      'https://new/b9': '1-100',
+    })
+    expect(migrated.hadCustomRange).toBe(true)
+  })
+
+  it('批量重导 B 时保留 A 的已换源待确认自定义范围任务，仅在重导 A 或新批次时清理', () => {
+    const pending = [
+      { bookUrl: 'https://new/a', bookName: '书A', sourceName: '新源A', range: '1-50' },
+      { bookUrl: 'https://new/c', bookName: '书C', sourceName: '新源C', range: '10-' },
+    ]
+    // 重试 B（preserveExistingResults = true）绝不能消费 A 和 C
+    const afterRetryB = updateSwitchedPendingBooksForBatch(pending, new Set(['https://old/b']), true)
+    expect(afterRetryB).toEqual(pending)
+
+    // 确认只重导 A：只移除 A，保留 C
+    const afterRetryA = updateSwitchedPendingBooksForBatch(afterRetryB, new Set(['https://new/a']), true)
+    expect(afterRetryA).toEqual([pending[1]])
+
+    // 全新批量导出（preserveExistingResults = false）：全部清空
+    const afterFreshBatch = updateSwitchedPendingBooksForBatch(pending, new Set(['https://old/b']), false)
+    expect(afterFreshBatch).toEqual([])
+
+    // 即使左侧取消勾选把 chapterRanges[A] 清空，点击「按原范围重导此书」仍严格按 pending.range = '1-50' 导出
+    const bookA = { bookUrl: 'https://new/a', name: '书A' }
+    expect(buildSwitchedPendingRetryRanges(bookA, pending[0]!, false)).toEqual({
+      valid: true,
+      ranges: { 'https://new/a': '1-50' },
+    })
+    // 只有点击「清空范围导全部」才返回空范围
+    expect(buildSwitchedPendingRetryRanges(bookA, pending[0]!, true)).toEqual({
+      valid: true,
+      ranges: {},
+    })
   })
 })

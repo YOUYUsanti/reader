@@ -87,6 +87,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::export::pick_export_folder,
         commands::export::export_books_sse,
         commands::export::cancel_export_books,
+        commands::export::probe_export_source_candidate,
         commands::http_tts::get_http_tts_list,
         commands::http_tts::save_http_tts_list,
         commands::http_tts::delete_http_tts,

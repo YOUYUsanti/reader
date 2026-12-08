@@ -3562,7 +3562,7 @@ pub(crate) enum CacheStopReason {
 }
 
 impl CacheStopReason {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             CacheStopReason::Completed => "completed",
             CacheStopReason::Cancelled => "cancelled",

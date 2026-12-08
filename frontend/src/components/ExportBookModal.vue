@@ -11,7 +11,7 @@
               <p class="eyebrow">本地备份</p>
               <h2 id="export-title">导出书籍</h2>
             </div>
-            <button v-if="!exporting && !pickingFolder" class="icon-btn" aria-label="关闭导出" @click="close">
+            <button v-if="!exporting && !pickingFolder && !switchingSource" class="icon-btn" aria-label="关闭导出" @click="close">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M18 6 6 18M6 6l12 12" />
               </svg>
@@ -93,7 +93,131 @@
             </aside>
 
             <div class="settings-pane">
-              <section class="settings-panel">
+              <section
+                v-if="hasBatchOutcomes || switchedPendingRangeBooks.length > 0"
+                class="settings-panel rescue-panel"
+                role="status"
+                aria-label="导出结果与异常处理"
+              >
+                <div class="panel-head">
+                  <h3>{{ failedItems.length || switchedPendingRangeBooks.length ? '导出异常与原地处理' : '本次导出结果' }}</h3>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    :disabled="switchingSource"
+                    @click="clearBatchOutcomes"
+                  >收起</button>
+                </div>
+
+                <div
+                  v-for="pending in switchedPendingRangeBooks"
+                  :key="pending.bookUrl"
+                  class="switched-range-tip"
+                >
+                  <p>
+                    《{{ pending.bookName }}》已切换到新书源「{{ pending.sourceName }}」。该书此前设置了自定义章节范围
+                    <code>{{ pending.range }}</code>，新源目录章数可能不同，请确认后再重导：
+                  </p>
+                  <div class="rescue-actions">
+                    <button
+                      type="button"
+                      class="rescue-btn primary"
+                      :disabled="pickingFolder || switchingSource"
+                      @click="retrySwitchedPendingBook(pending, false)"
+                    >按原范围重导此书</button>
+                    <button
+                      type="button"
+                      class="rescue-btn"
+                      :disabled="pickingFolder || switchingSource"
+                      @click="retrySwitchedPendingBook(pending, true)"
+                    >清空范围导全部</button>
+                  </div>
+                </div>
+
+                <div v-if="failedItems.length" class="rescue-list">
+                  <article
+                    v-for="item in failedItems"
+                    :key="`${item.bookUrl || item.name}`"
+                    class="rescue-card"
+                    :class="{ 'is-local-error': item.stopReason === 'local_error' }"
+                  >
+                    <div class="rescue-card-head">
+                      <strong>{{ item.name }}</strong>
+                      <span v-if="item.stopReason === 'circuit_open'" class="rescue-pill warn">书源熔断</span>
+                      <span v-else-if="item.stopReason === 'local_error'" class="rescue-pill danger">本地异常</span>
+                      <span v-else class="rescue-pill neutral">导出失败</span>
+                    </div>
+                    <p class="rescue-reason">{{ item.circuitReason || item.error }}</p>
+                    <p v-if="failedItemCachedCount(item) > 0" class="rescue-meta">
+                      本地已保留 {{ failedItemCachedCount(item) }} 章缓存未丢失（换源后将按新目录重新缓存，旧缓存默认暂留）
+                    </p>
+                    <div class="rescue-actions">
+                      <button
+                        v-if="canSwitchSourceForFailed(item)"
+                        type="button"
+                        class="rescue-btn primary"
+                        :disabled="switchingSource || pickingFolder"
+                        @click="toggleInlineSourcePanel(item)"
+                      >
+                        {{ switchingBookUrl === item.bookUrl ? '收起换源面板' : '原地换书源并重导' }}
+                      </button>
+                      <button
+                        v-if="failedItemCachedCount(item) > 0 && findShelfBook(item.bookUrl)"
+                        type="button"
+                        class="rescue-btn"
+                        :disabled="switchingSource || pickingFolder"
+                        @click="exportCachedOnlyForFailed(item)"
+                      >先导出已缓存 {{ failedItemCachedCount(item) }} 章</button>
+                      <button
+                        v-if="canSwitchSourceForFailed(item)"
+                        type="button"
+                        class="rescue-btn ghost"
+                        :disabled="switchingSource || pickingFolder"
+                        @click="openInCacheManager(item.bookUrl)"
+                      >去缓存管理</button>
+                      <button
+                        v-if="!canSwitchSourceForFailed(item) && findShelfBook(item.bookUrl)"
+                        type="button"
+                        class="rescue-btn"
+                        :disabled="switchingSource || pickingFolder"
+                        @click="retryFailedBookDirect(item)"
+                      >重试此书</button>
+                    </div>
+
+                    <div
+                      v-if="switchingBookUrl === item.bookUrl && activeSwitchPanelBook"
+                      class="inline-switch-wrap"
+                    >
+                      <CacheSourceSwitchPanel
+                        :book="activeSwitchPanelBook"
+                        :has-active-task="false"
+                        :switching="switchingSource"
+                        :old-cached-count="activeSwitchPanelBook.cachedChapterCount"
+                        :old-cache-size-text="formatBytes(activeSwitchPanelBook.cacheSizeBytes)"
+                        :confirm-label="activeSwitchConfirmLabel"
+                        :notice-text="activeSwitchNoticeText"
+                        :enable-smart-probe="true"
+                        :reference-chapter-count="activeSwitchPanelBook.totalChapterCount"
+                        @close="switchingBookUrl = null"
+                        @confirm="handleExportSourceSwitchConfirm"
+                      />
+                    </div>
+                  </article>
+                </div>
+
+                <div v-if="doneItems.length" class="rescue-done-list">
+                  <p class="rescue-done-title">已成功导出 {{ doneItems.length }} 本（重导失败书不会覆盖以下文件）</p>
+                  <div v-for="(item, idx) in doneItems" :key="`${item.path}-${idx}`" class="done-item compact">
+                    <div class="done-item-head">
+                      <strong>{{ item.name }}</strong>
+                      <span v-if="item.meta" class="done-item-meta">{{ item.meta }}</span>
+                    </div>
+                    <span>{{ item.path }}</span>
+                  </div>
+                </div>
+              </section>
+
+              <section class="settings-panel" :class="{ wide: hasBatchOutcomes || switchedPendingRangeBooks.length > 0 }">
                 <h3>导出格式</h3>
                 <div class="format-options">
                   <button type="button" :class="{ active: format === 'txt' }" @click="format = 'txt'">
@@ -173,14 +297,14 @@
 
           <footer class="modal-foot">
             <template v-if="!exporting">
-              <span class="foot-summary">{{ pickingFolder ? '请在系统弹窗中选择导出目录…' : exportSummary }}</span>
-              <button class="ghost-btn" :disabled="pickingFolder" @click="close">关闭</button>
-              <button class="primary-btn" :disabled="!canExport || pickingFolder" @click="startExport">
+              <span class="foot-summary">{{ switchingSource ? '正在切换书源并准备重导…' : (pickingFolder ? '请在系统弹窗中选择导出目录…' : exportSummary) }}</span>
+              <button class="ghost-btn" :disabled="pickingFolder || switchingSource" @click="close">关闭</button>
+              <button class="primary-btn" :disabled="!canExport || pickingFolder || switchingSource" @click="startExport">
                 {{ pickingFolder ? '选择目录中…' : '开始导出' }}
               </button>
             </template>
             <template v-else>
-              <span class="foot-summary">{{ doneItems.length + failedItems.length }}/{{ exportBookTotal }} 本完成</span>
+              <span class="foot-summary">{{ batchFinishedCount }}/{{ exportBookTotal }} 本完成</span>
               <button class="ghost-btn danger" :disabled="cancelling" @click="cancelExport">
                 {{ cancelling ? '取消中…' : '取消导出' }}
               </button>
@@ -197,34 +321,49 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useAppStore } from '../stores/app'
-import { getCacheOverview } from '../api/cache'
+import { saveBookProgress, setBookSource } from '../api/bookshelf'
+import { getCacheManifest, getCacheOverview } from '../api/cache'
 import { toError } from '../api/invoke'
 import { newSseTaskId, openSse, type SseLike } from '../api/sse'
 import { isTauriRuntime } from '../api/transport'
 import { filterShelfBooks, normalizeShelfKeyword } from '../utils/bookshelfFilter'
+import { resolveStrictChapterIndexByTitle } from '../utils/chapterMatch'
 import { isLocalBook } from '../utils/localBook'
+import CacheSourceSwitchPanel from './CacheSourceSwitchPanel.vue'
 import {
   buildFromCurrentProgressRange,
+  buildSwitchedPendingRetryRanges,
   calcExportProgressPercent,
   formatBookCacheBadge,
   formatExportCompletionMessage,
   formatExportSummary,
+  isRecoverableExportSourceError,
+  migrateExportStateAfterSourceSwitch,
+  normalizeExportFailedPayload,
   normalizePickedExportFolder,
   pruneChapterRanges,
   resolveExportProgressHint,
   resolveExportStageTitle,
+  resolveFailedBookCachedCount,
   selectVisibleOrAllBooks,
   summarizeSelectedCacheNeeds,
   toggleBookSelection,
+  updateSwitchedPendingBooksForBatch,
   validateExportRanges,
   type BookCacheBadge,
   type BookCacheStatusSummary,
+  type ExportDoneItem,
+  type ExportFailedItem,
   type ExportProgressStage,
+  type SwitchedPendingRangeBook,
 } from '../utils/exportBooks'
-import type { Book } from '../types'
+import type { Book, CacheBookOverview, SearchBook } from '../types'
 
 const props = defineProps<{ modelValue: boolean }>()
-const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  (e: 'openCacheManager', bookUrl: string): void
+}>()
 const shelfStore = useBookshelfStore()
 const appStore = useAppStore()
 const books = computed<Book[]>(() => shelfStore.books)
@@ -239,28 +378,39 @@ const chapterRanges = reactive<Record<string, string>>({})
 const format = ref<'txt' | 'epub'>('txt')
 const autoDownloadMissing = ref(true)
 const cacheOverviewMap = ref<Map<string, BookCacheStatusSummary>>(new Map())
+const cacheOverviewFullMap = ref<Map<string, CacheBookOverview>>(new Map())
 const cacheOverviewLoaded = ref(false)
 const cacheOverviewFailed = ref(false)
 const runtimeError = ref('')
 const pickingFolder = ref(false)
+const startingBatch = ref(false)
 const cancelling = ref(false)
 const exporting = ref(false)
+const switchingSource = ref(false)
+const switchingBookUrl = ref<string | null>(null)
+const lastExportFolder = ref<string | null>(null)
+const switchedPendingRangeBooks = ref<SwitchedPendingRangeBook[]>([])
 const currentBookName = ref('')
 const doneCount = ref(0)
 const chapterTotal = ref(0)
 const exportBookTotal = ref(0)
+const batchFinishedCount = ref(0)
 const chapterTitle = ref('')
 const progressStage = ref<ExportProgressStage>('')
 const downloadedChapterCount = ref(0)
 const missingChapterCount = ref(0)
 const failedChapterCount = ref(0)
-const doneItems = ref<{ name: string; path: string; meta?: string; failedChapters?: number }[]>([])
-const failedItems = ref<{ name: string; error: string }[]>([])
+const doneItems = ref<ExportDoneItem[]>([])
+const failedItems = ref<ExportFailedItem[]>([])
+let activeBatchBooks: Book[] = []
 let stream: SseLike | null = null
 let activeTaskId: string | null = null
 let cancelTimer: ReturnType<typeof setTimeout> | null = null
 let cacheFetchSeq = 0
 let disposed = false
+
+const isDesktop = computed(() => isTauriRuntime())
+const hasBatchOutcomes = computed(() => doneItems.value.length > 0 || failedItems.value.length > 0)
 
 const selectedBooks = computed(() => books.value.filter((book) => selectedUrls.value.has(book.bookUrl)))
 const rangeValidation = computed(() => validateExportRanges(selectedBooks.value, chapterRanges))
@@ -300,7 +450,7 @@ const autoDownloadHint = computed(() => {
 const overallPercent = computed(() => calcExportProgressPercent({
   exportBookTotal: exportBookTotal.value,
   selectedBookCount: selectedBooks.value.length,
-  finishedBookCount: doneItems.value.length + failedItems.value.length,
+  finishedBookCount: batchFinishedCount.value,
   doneChapterCount: doneCount.value,
   chapterTotal: chapterTotal.value,
 }))
@@ -314,6 +464,73 @@ const progressHint = computed(() => resolveExportProgressHint({
   failedChapters: failedChapterCount.value,
   cancelling: cancelling.value,
 }))
+
+const activeSwitchFailedItem = computed<ExportFailedItem | null>(() => {
+  if (!switchingBookUrl.value) return null
+  return failedItems.value.find((item) => item.bookUrl === switchingBookUrl.value) ?? null
+})
+
+const activeSwitchPanelBook = computed<CacheBookOverview | null>(() => {
+  const target = activeSwitchFailedItem.value
+  if (!target) return null
+  const overview = cacheOverviewFullMap.value.get(target.bookUrl)
+  if (overview) return overview
+  const shelfBook = findShelfBook(target.bookUrl)
+  return {
+    bookUrl: shelfBook?.bookUrl ?? target.bookUrl,
+    name: shelfBook?.name ?? target.name,
+    author: shelfBook?.author ?? '',
+    origin: shelfBook?.origin ?? target.origin,
+    originName: shelfBook?.originName,
+    coverUrl: shelfBook?.coverUrl,
+    totalChapterCount: shelfBook?.totalChapterNum ?? 0,
+    cachedChapterCount: failedItemCachedCount(target),
+    failedCount: 0,
+    updatedAt: Date.now(),
+    failedChapters: [],
+    cacheSizeBytes: 0,
+  }
+})
+
+const activeSwitchConfirmLabel = computed(() => {
+  const target = activeSwitchFailedItem.value
+  if (!target) return '切换并重导此书'
+  const customRange = (chapterRanges[target.bookUrl] || '').trim()
+  return customRange ? '切换到此书源（随后确认范围）' : '切换并立即重导此书'
+})
+
+const activeSwitchNoticeText = computed(() => {
+  const target = activeSwitchFailedItem.value
+  const oldCached = target ? failedItemCachedCount(target) : 0
+  const customRange = target ? (chapterRanges[target.bookUrl] || '').trim() : ''
+  const base = oldCached > 0
+    ? `将更改书架中本书的默认书源，并按新源目录重新下载导出；旧源 ${oldCached} 章缓存默认暂留硬盘（闲置 24 小时后可能自动回收），不计入新源进度。`
+    : '将更改书架中本书的默认书源，并按新源目录重新下载导出（不跨源混拼旧缓存）。'
+  return customRange
+    ? `${base} 注意：该书已设置自定义章节范围（${customRange}），切换后需确认范围再重导。`
+    : base
+})
+
+function findShelfBook(bookUrl: string): Book | undefined {
+  if (!bookUrl) return undefined
+  return books.value.find((b) => b.bookUrl === bookUrl)
+}
+
+function canSwitchSourceForFailed(item: ExportFailedItem): boolean {
+  const shelfBook = findShelfBook(item.bookUrl)
+  return isRecoverableExportSourceError(item, isDesktop.value, shelfBook) && !!shelfBook
+}
+
+function failedItemCachedCount(item: ExportFailedItem): number {
+  return resolveFailedBookCachedCount(item, cacheOverviewMap.value.get(item.bookUrl))
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
 
 function bookBadge(book: Book): BookCacheBadge | null {
   if (isLocalBook(book)) {
@@ -332,14 +549,17 @@ async function refreshCacheOverview() {
     const list = await getCacheOverview()
     if (disposed || seq !== cacheFetchSeq) return
     const next = new Map<string, BookCacheStatusSummary>()
+    const nextFull = new Map<string, CacheBookOverview>()
     for (const item of list) {
       next.set(item.bookUrl, {
         cachedChapterCount: item.cachedChapterCount,
         totalChapterCount: item.totalChapterCount,
         failedCount: item.failedCount,
       })
+      nextFull.set(item.bookUrl, item)
     }
     cacheOverviewMap.value = next
+    cacheOverviewFullMap.value = nextFull
     cacheOverviewLoaded.value = true
     cacheOverviewFailed.value = false
   } catch {
@@ -373,14 +593,38 @@ function resetBookProgress() {
 }
 
 function syncPreset() {
-  if (exporting.value || pickingFolder.value) return
+  if (exporting.value || pickingFolder.value || switchingSource.value) return
   searchKeyword.value = ''
   runtimeError.value = ''
+  doneItems.value = []
+  failedItems.value = []
+  switchingBookUrl.value = null
+  switchedPendingRangeBooks.value = []
+  lastExportFolder.value = null
   selectedUrls.value = new Set(
     shelfStore.editMode && shelfStore.selectedBookUrls.size > 0 ? shelfStore.selectedBookUrls : [],
   )
   pruneChapterRanges(chapterRanges, selectedUrls.value)
   void refreshCacheOverview()
+}
+
+function clearBatchOutcomes() {
+  if (switchingSource.value) return
+  doneItems.value = []
+  failedItems.value = []
+  switchingBookUrl.value = null
+  switchedPendingRangeBooks.value = []
+  runtimeError.value = ''
+}
+
+function toggleInlineSourcePanel(item: ExportFailedItem) {
+  if (switchingSource.value) return
+  switchingBookUrl.value = switchingBookUrl.value === item.bookUrl ? null : item.bookUrl
+}
+
+function openInCacheManager(bookUrl: string) {
+  if (exporting.value || pickingFolder.value || switchingSource.value) return
+  emit('openCacheManager', bookUrl)
 }
 
 function toggle(url: string) {
@@ -409,149 +653,383 @@ function useCurrentProgress() {
 }
 
 function close() {
-  if (exporting.value || pickingFolder.value) return
+  if (exporting.value || pickingFolder.value || switchingSource.value) return
   emit('update:modelValue', false)
 }
 
-async function startExport() {
-  if (pickingFolder.value || exporting.value || !rangeValidation.value.valid) return
-  const booksToExport = [...selectedBooks.value]
-  if (booksToExport.length === 0) return
-  const rangesToExport = { ...rangeValidation.value.ranges }
-  const selectedFormat = format.value
-
-  runtimeError.value = ''
-  if (!isTauriRuntime()) {
-    const msg = '仅桌面端支持导出书籍到本地目录'
-    runtimeError.value = msg
-    appStore.showToast(msg, 'error')
-    return
-  }
-
-  let folder: string | null = null
+async function pickFolderOrReuse(reuseFolder: string | null): Promise<string | null> {
+  if (reuseFolder) return reuseFolder
   pickingFolder.value = true
   try {
     // 走 Rust 独立有主非阻塞命令：显式绑定主窗句柄 + 选框期间临时解除置顶并在退出时恢复。
     const selected = await invoke<string | null>('pick_export_folder')
-    folder = normalizePickedExportFolder(selected)
+    const normalized = normalizePickedExportFolder(selected)
+    if (normalized) {
+      lastExportFolder.value = normalized
+    }
+    return normalized
   } catch (err: unknown) {
     const msg = toError(err, '打开目录选择器失败').message
     runtimeError.value = msg
     appStore.showToast(msg, 'error')
-    return
+    return null
   } finally {
     pickingFolder.value = false
   }
-  if (!folder || disposed || !props.modelValue) {
+}
+
+async function runExportBatch(options: {
+  booksToExport: Book[]
+  rangesToExport: Record<string, string>
+  selectedFormat: 'txt' | 'epub'
+  autoDownload: boolean
+  reuseFolder?: string | null
+  preserveExistingResults?: boolean
+}) {
+  if (startingBatch.value || pickingFolder.value || exporting.value || switchingSource.value) return
+  if (options.booksToExport.length === 0) return
+
+  startingBatch.value = true
+  try {
+    runtimeError.value = ''
+    if (!isTauriRuntime()) {
+      const msg = '仅桌面端支持导出书籍到本地目录'
+      runtimeError.value = msg
+      appStore.showToast(msg, 'error')
+      return
+    }
+
+    const folder = await pickFolderOrReuse(options.reuseFolder ?? null)
+    if (!folder || disposed || !props.modelValue) {
+      return
+    }
+
+    const retryUrlSet = new Set(options.booksToExport.map((b) => b.bookUrl))
+    if (options.preserveExistingResults) {
+      failedItems.value = failedItems.value.filter((item) => !retryUrlSet.has(item.bookUrl))
+    } else {
+      doneItems.value = []
+      failedItems.value = []
+    }
+    switchingBookUrl.value = null
+    switchedPendingRangeBooks.value = updateSwitchedPendingBooksForBatch(
+      switchedPendingRangeBooks.value,
+      retryUrlSet,
+      Boolean(options.preserveExistingResults),
+    )
+    activeBatchBooks = [...options.booksToExport]
+
+    resetBookProgress()
+    currentBookName.value = options.booksToExport[0]?.name ?? ''
+    exportBookTotal.value = options.booksToExport.length
+    batchFinishedCount.value = 0
+    cancelling.value = false
+    exporting.value = true
+    closeStream()
+    const taskId = newSseTaskId('export')
+    activeTaskId = taskId
+    const batchStartDoneCount = doneItems.value.length
+    const batchStartFailedCount = failedItems.value.length
+    const activeStream = openSse(
+      'export_books_sse',
+      {
+        books: options.booksToExport,
+        format: options.selectedFormat,
+        chapterRanges: options.rangesToExport,
+        folder,
+        taskId,
+        autoDownloadMissing: options.autoDownload,
+      },
+      {
+        cancel: {
+          command: 'cancel_export_books',
+          taskId,
+        },
+      },
+    )
+    stream = activeStream
+    activeStream.onmessage = (event) => {
+      if (stream !== activeStream) return
+      const payload = event.data as {
+        event?: string
+        bookIndex?: number
+        bookName?: string
+        bookUrl?: string
+        origin?: string
+        done?: number
+        total?: number
+        stage?: ExportProgressStage
+        downloadedCount?: number
+        missingCount?: number
+        failedChapters?: number
+        downloadedChapters?: number
+        skippedUncached?: number
+        cachedChapters?: number | null
+        chapterTitle?: string
+        path?: string
+        error?: string
+        stopReason?: string | null
+        circuitReason?: string | null
+      }
+      if (payload.event === 'progress') {
+        currentBookName.value = payload.bookName ?? currentBookName.value
+        doneCount.value = payload.done ?? doneCount.value
+        chapterTotal.value = payload.total ?? chapterTotal.value
+        progressStage.value = payload.stage ?? progressStage.value
+        downloadedChapterCount.value = payload.downloadedCount ?? downloadedChapterCount.value
+        missingChapterCount.value = payload.missingCount ?? missingChapterCount.value
+        failedChapterCount.value = payload.failedChapters ?? failedChapterCount.value
+        chapterTitle.value = payload.chapterTitle ?? ''
+      } else if (payload.event === 'book_done') {
+        const fallbackBook = typeof payload.bookIndex === 'number'
+          ? activeBatchBooks[payload.bookIndex]
+          : undefined
+        const parts: string[] = []
+        if ((payload.downloadedChapters ?? 0) > 0) parts.push(`自动下载 ${payload.downloadedChapters} 章`)
+        if ((payload.skippedUncached ?? 0) > 0) parts.push(`跳过 ${payload.skippedUncached} 章未下载`)
+        if ((payload.failedChapters ?? 0) > 0) parts.push(`${payload.failedChapters} 章失败`)
+        doneItems.value.push({
+          bookUrl: fallbackBook?.bookUrl,
+          name: payload.bookName ?? fallbackBook?.name ?? '',
+          path: payload.path ?? '',
+          meta: parts.join(' · ') || undefined,
+          failedChapters: payload.failedChapters,
+        })
+        batchFinishedCount.value += 1
+        resetBookProgress()
+      } else if (payload.event === 'book_failed') {
+        const fallbackBook = typeof payload.bookIndex === 'number'
+          ? activeBatchBooks[payload.bookIndex]
+          : undefined
+        failedItems.value.push(normalizeExportFailedPayload(payload, fallbackBook))
+        batchFinishedCount.value += 1
+        resetBookProgress()
+      }
+    }
+    activeStream.addEventListener('end', (event) => {
+      if (stream !== activeStream) return
+      const payload = event.data as {
+        succeeded?: number
+        failed?: number
+        failedChapters?: number
+        downloadedChapters?: number
+        skippedUncached?: number
+        folder?: string
+        cancelled?: boolean
+      }
+      exporting.value = false
+      cancelling.value = false
+      closeStream()
+      void refreshCacheOverview()
+      const newFailed = failedItems.value.slice(batchStartFailedCount)
+      const newDone = doneItems.value.slice(batchStartDoneCount)
+      if (!payload.cancelled && newFailed.length === 0 && newDone.length > 0) {
+        runtimeError.value = ''
+      }
+      const summary = formatExportCompletionMessage(payload)
+      appStore.showToast(summary.text, summary.type)
+    })
+    activeStream.onerror = (event) => {
+      if (stream !== activeStream) return
+      exporting.value = false
+      cancelling.value = false
+      closeStream()
+      const raw = typeof event === 'object' && event !== null
+        ? (event as { data?: unknown }).data
+        : event
+      const errMsg = typeof raw === 'object' && raw !== null && 'errorMsg' in raw
+        ? String((raw as { errorMsg?: unknown }).errorMsg ?? '导出失败')
+        : toError(raw, '导出失败').message
+      runtimeError.value = errMsg
+      appStore.showToast(errMsg, 'error')
+    }
+  } finally {
+    startingBatch.value = false
+  }
+}
+
+async function startExport() {
+  if (pickingFolder.value || exporting.value || switchingSource.value || !rangeValidation.value.valid) return
+  const booksToExport = [...selectedBooks.value]
+  if (booksToExport.length === 0) return
+  await runExportBatch({
+    booksToExport,
+    rangesToExport: { ...rangeValidation.value.ranges },
+    selectedFormat: format.value,
+    autoDownload: autoDownloadMissing.value,
+    reuseFolder: null,
+    preserveExistingResults: false,
+  })
+}
+
+async function exportCachedOnlyForFailed(item: ExportFailedItem) {
+  const shelfBook = findShelfBook(item.bookUrl)
+  if (!shelfBook) return
+  const rawRange = (chapterRanges[shelfBook.bookUrl] || '').trim()
+  const singleValidation = validateExportRanges([shelfBook], chapterRanges)
+  if (!singleValidation.valid) {
+    runtimeError.value = singleValidation.error
+    return
+  }
+  await runExportBatch({
+    booksToExport: [shelfBook],
+    rangesToExport: rawRange ? singleValidation.ranges : {},
+    selectedFormat: format.value,
+    autoDownload: false,
+    reuseFolder: lastExportFolder.value,
+    preserveExistingResults: true,
+  })
+}
+
+async function retryFailedBookDirect(item: ExportFailedItem) {
+  const shelfBook = findShelfBook(item.bookUrl)
+  if (!shelfBook) return
+  const singleValidation = validateExportRanges([shelfBook], chapterRanges)
+  if (!singleValidation.valid) {
+    runtimeError.value = singleValidation.error
+    return
+  }
+  await runExportBatch({
+    booksToExport: [shelfBook],
+    rangesToExport: singleValidation.ranges,
+    selectedFormat: format.value,
+    autoDownload: autoDownloadMissing.value,
+    reuseFolder: lastExportFolder.value,
+    preserveExistingResults: true,
+  })
+}
+
+async function retrySwitchedPendingBook(pending: SwitchedPendingRangeBook, clearRange: boolean) {
+  const shelfBook = findShelfBook(pending.bookUrl)
+  if (!shelfBook) {
+    switchedPendingRangeBooks.value = switchedPendingRangeBooks.value.filter(
+      (item) => item.bookUrl !== pending.bookUrl,
+    )
+    return
+  }
+  if (clearRange) {
+    delete chapterRanges[shelfBook.bookUrl]
+  } else if (pending.range.trim()) {
+    chapterRanges[shelfBook.bookUrl] = pending.range.trim()
+  }
+  const singleValidation = buildSwitchedPendingRetryRanges(shelfBook, pending, clearRange)
+  if (!singleValidation.valid) {
+    runtimeError.value = singleValidation.error
+    return
+  }
+  await runExportBatch({
+    booksToExport: [shelfBook],
+    rangesToExport: singleValidation.ranges,
+    selectedFormat: format.value,
+    autoDownload: true,
+    reuseFolder: lastExportFolder.value,
+    preserveExistingResults: true,
+  })
+}
+
+async function handleExportSourceSwitchConfirm(candidate: SearchBook, cleanOldCache: boolean) {
+  const target = activeSwitchFailedItem.value
+  if (!target || switchingSource.value) return
+  const oldBookUrl = target.bookUrl
+  const shelfBook = findShelfBook(oldBookUrl)
+  if (!shelfBook) {
+    appStore.showToast('当前书籍绑定已变更，请刷新书架后重试', 'warning')
+    switchingBookUrl.value = null
+    await shelfStore.fetchBooks({ prefetch: false }).catch(() => undefined)
     return
   }
 
-  doneItems.value = []
-  failedItems.value = []
-  resetBookProgress()
-  currentBookName.value = booksToExport[0]?.name ?? ''
-  exportBookTotal.value = booksToExport.length
-  cancelling.value = false
-  exporting.value = true
-  closeStream()
-  const taskId = newSseTaskId('export')
-  activeTaskId = taskId
-  const activeStream = openSse(
-    'export_books_sse',
-    {
-      books: booksToExport,
-      format: selectedFormat,
-      chapterRanges: rangesToExport,
-      folder,
-      taskId,
-      autoDownloadMissing: autoDownloadMissing.value,
-    },
-    {
-      cancel: {
-        command: 'cancel_export_books',
-        taskId,
-      },
-    },
-  )
-  stream = activeStream
-  activeStream.onmessage = (event) => {
-    if (stream !== activeStream) return
-    const payload = event.data as {
-      event?: string
-      bookName?: string
-      done?: number
-      total?: number
-      stage?: ExportProgressStage
-      downloadedCount?: number
-      missingCount?: number
-      failedChapters?: number
-      downloadedChapters?: number
-      skippedUncached?: number
-      chapterTitle?: string
-      path?: string
-      error?: string
+  switchingSource.value = true
+  const previousDurTitle = shelfBook.durChapterTitle
+  try {
+    const updated = await setBookSource({
+      bookUrl: oldBookUrl,
+      newUrl: candidate.bookUrl,
+      bookSourceUrl: candidate.origin,
+      name: shelfBook.name,
+      author: shelfBook.author,
+      coverUrl: shelfBook.coverUrl,
+      intro: shelfBook.intro,
+      kind: shelfBook.kind,
+      latestChapterTitle: shelfBook.latestChapterTitle,
+      durChapterIndex: shelfBook.durChapterIndex,
+      durChapterTitle: shelfBook.durChapterTitle,
+      durChapterPos: shelfBook.durChapterPos,
+      durChapterTime: shelfBook.durChapterTime,
+      cleanOldCache,
+    })
+
+    await shelfStore.fetchBooks({ prefetch: false }).catch(() => undefined)
+    await refreshCacheOverview()
+
+    // 若新源清单已有目录且旧阅读标题唯一匹配，静默校准阅读索引。
+    if (previousDurTitle) {
+      const manifest = await getCacheManifest(updated.bookUrl).catch(() => null)
+      if (manifest?.chapters?.length) {
+        const matched = resolveStrictChapterIndexByTitle(manifest.chapters, previousDurTitle)
+        if (matched !== null && matched !== (updated.durChapterIndex ?? 0)) {
+          await saveBookProgress({
+            bookUrl: updated.bookUrl,
+            index: matched,
+            position: updated.durChapterPos ?? 0,
+          }).catch(() => undefined)
+        }
+      }
     }
-    if (payload.event === 'progress') {
-      currentBookName.value = payload.bookName ?? currentBookName.value
-      doneCount.value = payload.done ?? doneCount.value
-      chapterTotal.value = payload.total ?? chapterTotal.value
-      progressStage.value = payload.stage ?? progressStage.value
-      downloadedChapterCount.value = payload.downloadedCount ?? downloadedChapterCount.value
-      missingChapterCount.value = payload.missingCount ?? missingChapterCount.value
-      failedChapterCount.value = payload.failedChapters ?? failedChapterCount.value
-      chapterTitle.value = payload.chapterTitle ?? ''
-    } else if (payload.event === 'book_done') {
-      const parts: string[] = []
-      if ((payload.downloadedChapters ?? 0) > 0) parts.push(`自动下载 ${payload.downloadedChapters} 章`)
-      if ((payload.skippedUncached ?? 0) > 0) parts.push(`跳过 ${payload.skippedUncached} 章未下载`)
-      if ((payload.failedChapters ?? 0) > 0) parts.push(`${payload.failedChapters} 章失败`)
-      doneItems.value.push({
-        name: payload.bookName ?? '',
-        path: payload.path ?? '',
-        meta: parts.join(' · ') || undefined,
-        failedChapters: payload.failedChapters,
-      })
-      resetBookProgress()
-    } else if (payload.event === 'book_failed') {
-      failedItems.value.push({ name: payload.bookName ?? '', error: payload.error ?? '导出失败' })
-      resetBookProgress()
+
+    const migrated = migrateExportStateAfterSourceSwitch({
+      selectedUrls: selectedUrls.value,
+      chapterRanges,
+      oldBookUrl,
+      newBookUrl: updated.bookUrl,
+    })
+    selectedUrls.value = migrated.selectedUrls
+    for (const key of Object.keys(chapterRanges)) {
+      if (!(key in migrated.chapterRanges)) {
+        delete chapterRanges[key]
+      }
     }
-  }
-  activeStream.addEventListener('end', (event) => {
-    if (stream !== activeStream) return
-    const payload = event.data as {
-      succeeded?: number
-      failed?: number
-      failedChapters?: number
-      downloadedChapters?: number
-      skippedUncached?: number
-      folder?: string
-      cancelled?: boolean
+    for (const [k, v] of Object.entries(migrated.chapterRanges)) {
+      chapterRanges[k] = v
     }
-    const firstFailure = failedItems.value[0]
-    exporting.value = false
-    cancelling.value = false
-    closeStream()
-    void refreshCacheOverview()
-    if (!payload.cancelled && (payload.failed ?? 0) > 0 && firstFailure) {
-      runtimeError.value = `${firstFailure.name}：${firstFailure.error}`
+
+    failedItems.value = failedItems.value.filter((item) => item.bookUrl !== oldBookUrl)
+    switchingBookUrl.value = null
+
+    const sourceName = updated.originName || updated.origin || candidate.origin
+    const latestBook = findShelfBook(updated.bookUrl) ?? updated
+
+    if (migrated.hadCustomRange) {
+      switchedPendingRangeBooks.value = [
+        ...switchedPendingRangeBooks.value.filter(
+          (item) => item.bookUrl !== oldBookUrl && item.bookUrl !== latestBook.bookUrl,
+        ),
+        {
+          bookUrl: latestBook.bookUrl,
+          bookName: latestBook.name,
+          sourceName,
+          range: migrated.chapterRanges[latestBook.bookUrl] || '',
+        },
+      ]
+      appStore.showToast(`已切换到 ${sourceName}，请确认自定义章节范围后继续导出`, 'warning')
+      return
     }
-    const summary = formatExportCompletionMessage(payload)
-    appStore.showToast(summary.text, summary.type)
-  })
-  activeStream.onerror = (event) => {
-    if (stream !== activeStream) return
-    exporting.value = false
-    cancelling.value = false
-    closeStream()
-    const raw = typeof event === 'object' && event !== null
-      ? (event as { data?: unknown }).data
-      : event
-    const errMsg = typeof raw === 'object' && raw !== null && 'errorMsg' in raw
-      ? String((raw as { errorMsg?: unknown }).errorMsg ?? '导出失败')
-      : toError(raw, '导出失败').message
-    runtimeError.value = errMsg
-    appStore.showToast(errMsg, 'error')
+
+    appStore.showToast(`已切换到 ${sourceName}，正在按新源目录重新导出…`, 'success')
+    switchingSource.value = false
+    await runExportBatch({
+      booksToExport: [latestBook],
+      rangesToExport: {},
+      selectedFormat: format.value,
+      autoDownload: true,
+      reuseFolder: lastExportFolder.value,
+      preserveExistingResults: true,
+    })
+  } catch (err: unknown) {
+    const message = toError(err, '切换书源失败').message
+    appStore.showToast(`换源失败：${message}`, 'error')
+  } finally {
+    switchingSource.value = false
   }
 }
 
@@ -638,6 +1116,33 @@ onUnmounted(() => {
 .settings-panel { padding: 18px; border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-bg-elevated); box-shadow: 0 10px 28px rgba(27,34,40,.05); }
 .settings-panel.wide { margin-top: 14px; }
 .settings-panel h3 { margin: 0; font-size: 15px; letter-spacing: -.01em; }
+.rescue-panel { border-color: color-mix(in srgb, #d97706 32%, var(--color-border)); background: color-mix(in srgb, #d97706 4%, var(--color-bg-elevated)); }
+.rescue-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.rescue-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid color-mix(in srgb, #dc2626 24%, var(--color-border)); border-radius: var(--radius-md); background: var(--color-bg-elevated); }
+.rescue-card.is-local-error { border-color: color-mix(in srgb, #dc2626 42%, var(--color-border)); }
+.rescue-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rescue-card-head strong { font-size: 13.5px; color: var(--color-text); }
+.rescue-pill { padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 500; flex-shrink: 0; }
+.rescue-pill.warn { background: rgba(217, 119, 6, .14); color: #b45309; }
+.rescue-pill.danger { background: rgba(220, 38, 38, .12); color: #dc2626; }
+.rescue-pill.neutral { background: var(--color-bg-sunken); color: var(--color-text-secondary); }
+.rescue-reason { margin: 0; font-size: 12px; line-height: 1.5; color: #dc2626; word-break: break-word; }
+.rescue-meta { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--color-text-tertiary); font-variant-numeric: tabular-nums; }
+.rescue-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.rescue-btn { min-height: 30px; padding: 4px 11px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg); color: var(--color-text-secondary); font-size: 12px; font-weight: 500; cursor: pointer; }
+.rescue-btn:hover:not(:disabled) { border-color: var(--color-primary-border); color: var(--color-primary); }
+.rescue-btn.primary { border-color: var(--color-primary); background: var(--color-primary); color: #fff; }
+.rescue-btn.primary:hover:not(:disabled) { opacity: .92; color: #fff; }
+.rescue-btn.ghost { background: transparent; }
+.rescue-btn:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.rescue-btn:disabled { opacity: .48; cursor: not-allowed; }
+.inline-switch-wrap { margin-top: 8px; }
+.switched-range-tip { margin-top: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--color-primary) 30%, var(--color-border)); border-radius: var(--radius-md); background: var(--color-primary-bg); }
+.switched-range-tip p { margin: 0 0 8px; font-size: 12px; line-height: 1.5; color: var(--color-text); }
+.switched-range-tip code { padding: 1px 5px; border-radius: 4px; background: var(--color-bg-elevated); font-size: 11.5px; }
+.rescue-done-list { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--color-border); display: flex; flex-direction: column; gap: 6px; }
+.rescue-done-title { margin: 0; font-size: 11.5px; color: #15803d; font-weight: 500; }
+.done-item.compact { padding: 8px 10px; }
 .format-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-top: 14px; }
 .format-options button { display: flex; flex-direction: column; gap: 3px; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: transparent; cursor: pointer; text-align: left; }
 .format-options button strong { font-size: 15px; }

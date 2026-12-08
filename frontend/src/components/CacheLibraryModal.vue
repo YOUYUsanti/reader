@@ -416,7 +416,11 @@ import type {
 } from '../types'
 import type { SseLike } from '../api/sse'
 
-const props = defineProps<{ modelValue: boolean }>()
+const props = defineProps<{
+  modelValue: boolean
+  /** 外部打开缓存管理时希望自动定位选中的书籍 URL（如从导出弹窗跳转）。 */
+  initialBookUrl?: string
+}>()
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
 const appStore = useAppStore()
@@ -1195,6 +1199,12 @@ watch(
     }
     // 概览会顺带按磁盘重建清单，等它完成再读章节，避免拿到旧的缓存状态。
     void refreshData(!overview.value.length).then(() => {
+      const preferred = props.initialBookUrl?.trim()
+      if (preferred && overview.value.some((item) => item.bookUrl === preferred)) {
+        selectedUrl.value = preferred
+        void loadManifest(preferred)
+        return
+      }
       if (!selectedUrl.value && overview.value.length) selectedUrl.value = overview.value[0].bookUrl
       else if (selectedUrl.value) void loadManifest(selectedUrl.value)
     })

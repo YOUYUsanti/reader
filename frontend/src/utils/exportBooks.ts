@@ -9,12 +9,38 @@
  */
 
 import { isLocalBook } from './localBook'
+import type { CacheStopReason } from '../types'
 
 export interface ExportableBook {
   bookUrl: string
   name: string
   origin?: string
   durChapterIndex?: number
+}
+
+export interface ExportDoneItem {
+  bookUrl?: string
+  name: string
+  path: string
+  meta?: string
+  failedChapters?: number
+}
+
+export interface ExportFailedItem {
+  bookUrl: string
+  origin: string
+  name: string
+  error: string
+  stopReason: CacheStopReason | null
+  circuitReason: string | null
+  cachedChapters: number | null
+}
+
+export interface SwitchedPendingRangeBook {
+  bookUrl: string
+  bookName: string
+  sourceName: string
+  range: string
 }
 
 export interface BookCacheStatusSummary {
@@ -448,4 +474,152 @@ export function formatExportCompletionMessage(payload: {
     text: `已导出 ${ok} 本到: ${folder}`,
     type: 'success',
   }
+}
+
+const VALID_STOP_REASONS = new Set<CacheStopReason>([
+  'completed',
+  'cancelled',
+  'circuit_open',
+  'local_error',
+])
+
+/** 规整后端 `book_failed` SSE 载荷，严格提取结构化停因字段，绝不依赖文案正则猜原因。 */
+export function normalizeExportFailedPayload(
+  payload: {
+    bookIndex?: number
+    bookName?: string
+    bookUrl?: string
+    origin?: string
+    error?: string
+    stopReason?: string | null
+    circuitReason?: string | null
+    cachedChapters?: number | null
+  },
+  fallbackBook?: ExportableBook | null,
+): ExportFailedItem {
+  const rawStop = typeof payload.stopReason === 'string' ? payload.stopReason : null
+  const stopReason = rawStop && VALID_STOP_REASONS.has(rawStop as CacheStopReason)
+    ? (rawStop as CacheStopReason)
+    : null
+  const cachedChapters = typeof payload.cachedChapters === 'number' && Number.isFinite(payload.cachedChapters)
+    ? Math.max(0, Math.floor(payload.cachedChapters))
+    : null
+  const circuitReason = typeof payload.circuitReason === 'string' && payload.circuitReason.trim()
+    ? payload.circuitReason.trim()
+    : null
+  return {
+    bookUrl: (payload.bookUrl || fallbackBook?.bookUrl || '').trim(),
+    origin: (payload.origin || fallbackBook?.origin || '').trim(),
+    name: (payload.bookName || fallbackBook?.name || '未命名书籍').trim(),
+    error: (payload.error || '导出失败').trim(),
+    stopReason,
+    circuitReason,
+    cachedChapters,
+  }
+}
+
+/**
+ * 判定某条导出失败是否可安全展示「原地换书源」救生入口：
+ * - 必须为桌面端；
+ * - 必须具有有效 `bookUrl` 且不是本地书籍；
+ * - 必须由后端结构化标记为 `circuit_open`（`local_error` 或未知普通错不误导换源）。
+ */
+export function isRecoverableExportSourceError(
+  item: Pick<ExportFailedItem, 'bookUrl' | 'origin' | 'stopReason'>,
+  isDesktop: boolean,
+  shelfBook?: Pick<ExportableBook, 'bookUrl' | 'origin'> | null,
+): boolean {
+  if (!isDesktop) return false
+  if (item.stopReason !== 'circuit_open') return false
+  const effectiveUrl = shelfBook?.bookUrl || item.bookUrl
+  const effectiveOrigin = shelfBook?.origin || item.origin
+  if (!effectiveUrl) return false
+  return !isLocalBook({ origin: effectiveOrigin, bookUrl: effectiveUrl })
+}
+
+/** 计算失败书可立即走「仅导出已缓存」落盘的已缓存章数。 */
+export function resolveFailedBookCachedCount(
+  item: Pick<ExportFailedItem, 'cachedChapters'>,
+  cacheStatus?: BookCacheStatusSummary | null,
+): number {
+  if (typeof item.cachedChapters === 'number' && item.cachedChapters >= 0) {
+    return item.cachedChapters
+  }
+  return Math.max(0, cacheStatus?.cachedChapterCount ?? 0)
+}
+
+/**
+ * 原地换源成功后，把导出弹窗的选中集与章节范围从旧 `bookUrl` 无损迁到新 `bookUrl`：
+ * - 保留其他已选书籍与范围；
+ * - 若新旧 URL 不同，迁移勾选状态与章节范围（不把旧缓存计数带到新源）。
+ */
+export function migrateExportStateAfterSourceSwitch(params: {
+  selectedUrls: ReadonlySet<string>
+  chapterRanges: Readonly<Record<string, string>>
+  oldBookUrl: string
+  newBookUrl: string
+}): {
+  selectedUrls: Set<string>
+  chapterRanges: Record<string, string>
+  hadCustomRange: boolean
+} {
+  const nextSelected = new Set(params.selectedUrls)
+  const nextRanges: Record<string, string> = { ...params.chapterRanges }
+  const oldRange = (nextRanges[params.oldBookUrl] || '').trim()
+  const hadCustomRange = oldRange.length > 0
+
+  if (params.oldBookUrl !== params.newBookUrl) {
+    if (nextSelected.has(params.oldBookUrl)) {
+      nextSelected.delete(params.oldBookUrl)
+    }
+    nextSelected.add(params.newBookUrl)
+    if (params.oldBookUrl in nextRanges) {
+      delete nextRanges[params.oldBookUrl]
+    }
+    if (hadCustomRange) {
+      nextRanges[params.newBookUrl] = oldRange
+    }
+  } else {
+    nextSelected.add(params.newBookUrl)
+  }
+
+  return {
+    selectedUrls: nextSelected,
+    chapterRanges: nextRanges,
+    hadCustomRange,
+  }
+}
+
+/**
+ * 在发起单书重导或全新批量导出时维护「已换源待确认自定义范围」列表：
+ * - `preserveExistingResults = true`：仅消费本次实际重导书对应的待确认项，绝不误清其他书的待确认任务；
+ * - `preserveExistingResults = false`：全新批量导出时清空旧待确认项。
+ */
+export function updateSwitchedPendingBooksForBatch(
+  pendingBooks: ReadonlyArray<SwitchedPendingRangeBook>,
+  retryBookUrls: ReadonlySet<string>,
+  preserveExistingResults: boolean,
+): SwitchedPendingRangeBook[] {
+  if (!preserveExistingResults) return []
+  return pendingBooks.filter((entry) => !retryBookUrls.has(entry.bookUrl))
+}
+
+/**
+ * 为「已换源待确认自定义范围」的单书重导构造并校验章节范围映射：
+ * - `clearRange = true`：导出全部章节（返回空范围）；
+ * - `clearRange = false`：严格使用用户确认卡片上展示的 `pending.range`，即使左侧勾选曾被取消也不会退化成导全书。
+ */
+export function buildSwitchedPendingRetryRanges(
+  book: ExportableBook,
+  pending: SwitchedPendingRangeBook,
+  clearRange: boolean,
+): ExportRangesValidation {
+  if (clearRange) {
+    return { valid: true, ranges: {} }
+  }
+  const confirmedRange = pending.range.trim()
+  if (!confirmedRange) {
+    return { valid: true, ranges: {} }
+  }
+  return validateExportRanges([book], { [book.bookUrl]: confirmedRange })
 }
