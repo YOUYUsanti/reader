@@ -1,0 +1,603 @@
+<template>
+  <section class="csp-panel" aria-label="切换书源">
+    <header class="csp-head">
+      <div class="csp-head-main">
+        <h4>切换书源</h4>
+        <p>{{ book.name }} · 当前：{{ book.originName || book.origin }}</p>
+      </div>
+      <div class="csp-head-actions">
+        <button
+          v-if="searching"
+          class="csp-icon-btn"
+          type="button"
+          title="停止搜索"
+          @click="stopSearch"
+        >停止</button>
+        <button
+          v-else
+          class="csp-icon-btn"
+          type="button"
+          title="重新搜索书源"
+          @click="startSearch(true)"
+        >刷新</button>
+        <button class="csp-icon-btn" type="button" title="返回" @click="$emit('close')">返回</button>
+      </div>
+    </header>
+
+    <div class="csp-body">
+      <div v-if="searching && !preparedResults.length" class="csp-status">
+        <span class="csp-spinner"></span>
+        <span>正在搜索其他可用书源…</span>
+      </div>
+      <div v-else-if="!preparedResults.length && !searching" class="csp-empty">
+        暂未找到其他可用书源，可点击右上角「刷新」重搜。
+      </div>
+
+      <div v-else class="csp-list">
+        <button
+          v-for="item in preparedResults"
+          :key="sourceCandidateKey(item.book)"
+          type="button"
+          class="csp-item"
+          :class="{ active: isSelected(item.book) }"
+          @click="selectedCandidate = item.book"
+        >
+          <span class="csp-item-top">
+            <span class="csp-item-name">{{ sourceNameByOrigin(item.book.origin) }}</span>
+            <span v-if="!item.sameName" class="csp-badge warn">书名有差异</span>
+            <span v-else-if="item.sameAuthor" class="csp-badge good">同名同作者</span>
+          </span>
+          <span class="csp-item-meta">
+            <span v-if="item.book.author">{{ item.book.author }}</span>
+            <span v-if="item.book.lastChapter" class="csp-item-latest" :title="item.book.lastChapter">
+              {{ item.book.lastChapter }}
+            </span>
+          </span>
+        </button>
+      </div>
+
+      <div v-if="searching && preparedResults.length" class="csp-inline-loading">
+        <span class="csp-spinner small"></span>
+        <span>继续探测更多书源…（已找到 {{ preparedResults.length }} 个）</span>
+      </div>
+
+      <div v-if="hasMoreSources && !searching" class="csp-more-wrap">
+        <button class="csp-more-btn" type="button" :disabled="loadingMore" @click="loadMore">
+          {{ loadingMore ? '加载中…' : '继续扫描更多书源' }}
+        </button>
+      </div>
+    </div>
+
+    <footer class="csp-foot">
+      <div v-if="hasActiveTask" class="csp-notice">
+        切换前将自动停止当前缓存任务；新源目录与缓存按新书源独立统计。
+      </div>
+      <div v-else class="csp-notice">
+        新源目录与缓存将独立统计（默认保留旧源缓存作切回退路）。
+      </div>
+
+      <label
+        v-if="showCleanOldOption"
+        class="csp-clean-check"
+      >
+        <input v-model="cleanOldCache" type="checkbox" :disabled="switching" />
+        <span>同时清理旧源本地缓存与失败记录（{{ oldCachedCount }} 章 / {{ oldCacheSizeText }}）</span>
+      </label>
+
+      <div class="csp-foot-actions">
+        <button class="csp-ghost" type="button" :disabled="switching" @click="$emit('close')">取消</button>
+        <button
+          class="csp-primary"
+          type="button"
+          :disabled="!selectedCandidate || switching"
+          @click="confirmSwitch"
+        >
+          {{ switching ? '正在停止并切换…' : '切换到此书源' }}
+        </button>
+      </div>
+    </footer>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useSourceStore } from '../stores/source'
+import { getAvailableBookSourceSSE } from '../api/search'
+import type { SseLike } from '../api/sse'
+import {
+  matchesSourceSwitchTitle,
+  mergeSourceCandidates,
+  normalizeSourceSwitchAuthor,
+  sourceCandidateKey,
+} from '../utils/searchRank'
+import {
+  getSourceCandidateCache,
+  mergeForCommit,
+  sourceCandidateBookKey,
+  sourceCatalogSignatureOf,
+} from '../utils/sourceCandidateCache'
+import type { CacheBookOverview, SearchBook } from '../types'
+
+const props = defineProps<{
+  book: CacheBookOverview
+  hasActiveTask: boolean
+  switching: boolean
+  oldCachedCount: number
+  oldCacheSizeText: string
+}>()
+
+const emit = defineEmits<{
+  close: []
+  confirm: [candidate: SearchBook, cleanOldCache: boolean]
+}>()
+
+const sourceStore = useSourceStore()
+const sourceCandidateCache = getSourceCandidateCache()
+
+const searching = ref(false)
+const loadingMore = ref(false)
+const results = ref<SearchBook[]>([])
+const lastIndex = ref(-1)
+const hasMoreSources = ref(false)
+const selectedCandidate = ref<SearchBook | null>(null)
+const cleanOldCache = ref(false)
+let sse: SseLike | null = null
+
+function sourceKey(origin?: string) {
+  return (origin || '').trim().replace(/\/+$/, '')
+}
+
+function normalizeText(value?: string) {
+  return (value || '').trim().toLowerCase()
+}
+
+const enabledSourceOrigins = computed<Set<string> | null>(() => {
+  if (!sourceStore.sources.length) return null
+  return new Set(
+    sourceStore.sources
+      .filter((item) => item.enabled !== false)
+      .map((item) => sourceKey(item.bookSourceUrl)),
+  )
+})
+
+const sourceNameMap = computed(() => {
+  const map = new Map<string, string>()
+  for (const s of sourceStore.sources) {
+    map.set(sourceKey(s.bookSourceUrl), s.bookSourceName || s.bookSourceUrl)
+  }
+  return map
+})
+
+function sourceNameByOrigin(origin: string) {
+  return sourceNameMap.value.get(sourceKey(origin)) || origin
+}
+
+const preparedResults = computed(() => {
+  const currentName = normalizeText(props.book.name)
+  const currentAuthor = normalizeSourceSwitchAuthor(props.book.author)
+  const currentOriginKey = sourceKey(props.book.origin)
+
+  return results.value
+    .filter((item) => {
+      if (item.bookUrl === props.book.bookUrl && sourceKey(item.origin) === currentOriginKey) {
+        return false
+      }
+      if (enabledSourceOrigins.value && !enabledSourceOrigins.value.has(sourceKey(item.origin))) {
+        return false
+      }
+      return matchesSourceSwitchTitle(item.name, props.book.name)
+    })
+    .map((book) => {
+      const sameName = normalizeText(book.name) === currentName
+      const sameAuthor = !!currentAuthor && normalizeSourceSwitchAuthor(book.author) === currentAuthor
+      const score = (sameName ? 3 : 0) + (sameAuthor ? 3 : 0) + (book.lastChapter ? 1 : 0)
+      return { book, sameName, sameAuthor, score }
+    })
+    .sort((a, b) => b.score - a.score)
+})
+
+const showCleanOldOption = computed(() => {
+  if (!selectedCandidate.value) return false
+  // 仅跨 URL 换源且旧源确有缓存或失败记录时提供「顺手清理旧源」勾选项；
+  // 同 URL 换规则后端会自动隔离清空旧缓存，无需重复勾选。
+  return selectedCandidate.value.bookUrl !== props.book.bookUrl
+    && (props.oldCachedCount > 0 || props.book.failedCount > 0)
+})
+
+function isSelected(book: SearchBook) {
+  return selectedCandidate.value?.bookUrl === book.bookUrl
+    && sourceKey(selectedCandidate.value?.origin) === sourceKey(book.origin)
+}
+
+function cacheKey() {
+  return sourceCandidateBookKey({
+    name: props.book.name,
+    author: props.book.author,
+    bookUrl: props.book.bookUrl,
+    origin: props.book.origin,
+  })
+}
+
+function closeStream() {
+  if (sse) {
+    sse.close()
+    sse = null
+  }
+}
+
+function mergeCandidates(incoming: SearchBook[]) {
+  if (!incoming.length) return
+  results.value = mergeSourceCandidates(results.value, incoming)
+}
+
+function openStream(mode: 'initial' | 'more', refresh = false) {
+  closeStream()
+  const cachedBefore = sourceCandidateCache.get(cacheKey())?.books ?? []
+  const stream = getAvailableBookSourceSSE({
+    url: props.book.bookUrl,
+    name: props.book.name,
+    author: props.book.author,
+    origin: props.book.origin,
+    refresh: refresh ? 1 : 0,
+    lastIndex: mode === 'more' ? lastIndex.value : -1,
+    concurrentCount: 16,
+  })
+  sse = stream
+
+  stream.onmessage = (event) => {
+    const payload = event.data as { books?: SearchBook[]; lastIndex?: number; hasMore?: boolean } | SearchBook[]
+    if (Array.isArray(payload)) {
+      mergeCandidates(payload)
+      return
+    }
+    if (payload.books?.length) mergeCandidates(payload.books)
+    if (typeof payload.lastIndex === 'number') lastIndex.value = payload.lastIndex
+    if (typeof payload.hasMore === 'boolean') hasMoreSources.value = payload.hasMore
+  }
+
+  stream.addEventListener('end', (event) => {
+    const payload = event.data as { lastIndex?: number; hasMore?: boolean; hasErrors?: boolean } | undefined
+    if (typeof payload?.lastIndex === 'number') lastIndex.value = payload.lastIndex
+    if (typeof payload?.hasMore === 'boolean') hasMoreSources.value = payload.hasMore
+    searching.value = false
+    loadingMore.value = false
+    closeStream()
+    const merged = mergeForCommit(cachedBefore, results.value, !payload?.hasErrors, mergeSourceCandidates)
+    if (merged.length > 0) {
+      sourceCandidateCache.set(cacheKey(), sourceCatalogSignatureOf(sourceStore.sources), merged, !payload?.hasErrors)
+    }
+    if (!selectedCandidate.value && preparedResults.value.length) {
+      selectedCandidate.value = preparedResults.value[0].book
+    }
+  })
+
+  stream.onerror = () => {
+    searching.value = false
+    loadingMore.value = false
+    closeStream()
+  }
+}
+
+function startSearch(refresh = false) {
+  closeStream()
+  searching.value = true
+  loadingMore.value = false
+  results.value = []
+  lastIndex.value = -1
+  hasMoreSources.value = false
+  selectedCandidate.value = null
+  cleanOldCache.value = false
+  const cached = sourceCandidateCache.get(cacheKey())
+  if (cached?.books?.length) mergeCandidates(cached.books)
+  openStream('initial', refresh)
+}
+
+function loadMore() {
+  if (searching.value || loadingMore.value || !hasMoreSources.value) return
+  loadingMore.value = true
+  searching.value = true
+  openStream('more', false)
+}
+
+function stopSearch() {
+  closeStream()
+  searching.value = false
+  loadingMore.value = false
+}
+
+function confirmSwitch() {
+  if (!selectedCandidate.value || props.switching) return
+  stopSearch()
+  emit('confirm', selectedCandidate.value, showCleanOldOption.value ? cleanOldCache.value : false)
+}
+
+onMounted(async () => {
+  startSearch(false)
+  await sourceStore.fetchSources().catch(() => undefined)
+})
+
+watch(() => props.book.bookUrl, () => {
+  startSearch(false)
+})
+
+onUnmounted(() => {
+  closeStream()
+})
+</script>
+
+<style scoped>
+.csp-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--cl-divider);
+  border-radius: 12px;
+  background: var(--cl-control);
+  line-height: 1.5;
+}
+
+.csp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.csp-head-main {
+  min-width: 0;
+}
+
+.csp-head-main h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.csp-head-main p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.csp-head-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.csp-icon-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--cl-divider);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.csp-icon-btn:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.csp-icon-btn:focus-visible,
+.csp-item:focus-visible,
+.csp-more-btn:focus-visible,
+.csp-ghost:focus-visible,
+.csp-primary:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.csp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.csp-status,
+.csp-inline-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  padding: 6px 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.csp-empty {
+  padding: 16px 4px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  text-align: center;
+}
+
+.csp-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--cl-divider);
+  border-top-color: var(--color-primary);
+  border-radius: 50%;
+  animation: csp-spin 0.8s linear infinite;
+}
+
+.csp-spinner.small {
+  width: 12px;
+  height: 12px;
+}
+
+@keyframes csp-spin {
+  to { transform: rotate(360deg); }
+}
+
+.csp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.csp-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--cl-panel);
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.csp-item:hover {
+  background: var(--color-bg-hover);
+}
+
+.csp-item.active {
+  border-color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 10%, var(--cl-panel));
+}
+
+.csp-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.csp-item-name {
+  font-size: 13.5px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.csp-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.csp-badge.good {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+}
+
+.csp-badge.warn {
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+}
+
+.csp-item-meta {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  min-width: 0;
+}
+
+.csp-item-latest {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.csp-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.csp-more-btn {
+  padding: 4px 12px;
+  border: 1px solid var(--cl-divider);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.csp-more-btn:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.csp-more-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.csp-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--cl-divider);
+}
+
+.csp-notice {
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+}
+
+.csp-clean-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.csp-foot-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.csp-ghost,
+.csp-primary {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.csp-ghost {
+  border: 1px solid var(--cl-divider);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+
+.csp-ghost:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.csp-primary {
+  border: none;
+  background: var(--color-primary);
+  color: #fff;
+}
+
+.csp-primary:disabled,
+.csp-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+</style>

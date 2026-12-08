@@ -133,13 +133,31 @@
                       <span class="cl-muted">{{ selected.originName || selected.origin }}</span>
                     </p>
                   </div>
+                  <button
+                    v-if="canSwitchSource"
+                    class="cl-head-switch"
+                    type="button"
+                    :disabled="switchingSource"
+                    @click="toggleSourcePanel"
+                  >{{ sourcePanelOpen ? '收起换源' : '换书源' }}</button>
                 </div>
+
+                <CacheSourceSwitchPanel
+                  v-if="sourcePanelOpen && canSwitchSource"
+                  :book="selected"
+                  :has-active-task="detailBusy"
+                  :switching="switchingSource"
+                  :old-cached-count="detailCached"
+                  :old-cache-size-text="formatSize(selected.cacheSizeBytes)"
+                  @close="sourcePanelOpen = false"
+                  @confirm="handleSwitchSource"
+                />
 
                 <section class="cl-summary">
                   <div class="cl-hero">
                     <span class="cl-hero-percent">{{ detailPercentText }}</span>
                     <div class="cl-hero-text">
-                      <strong>{{ detailCached }} / {{ detailTotal }} 章</strong>
+                      <strong>本源已离线 {{ detailCached }} / {{ detailTotal }} 章</strong>
                       <span>{{ detailSub }}</span>
                     </div>
                     <div class="cl-hero-side">
@@ -157,17 +175,59 @@
                 <section v-if="selectedTask" class="cl-task">
                   <div class="cl-task-top">
                     <span>{{ taskLabel }}</span>
-                    <span>{{ taskPercent(selectedTask) }}%</span>
+                    <span>已处理 {{ taskPercent(selectedTask) }}%</span>
                   </div>
                   <div class="cl-task-track">
                     <span class="cl-task-fill" :style="{ width: `${taskPercent(selectedTask)}%` }"></span>
                   </div>
                   <div class="cl-task-meta">
-                    <span>{{ selectedTask.cached }} / {{ selectedTask.total || '…' }} 章</span>
+                    <span>已处理 {{ selectedTask.processed }} / {{ selectedTask.total || '…' }} 章</span>
+                    <span>本轮新增 {{ selectedTask.newlyCached }}</span>
                     <span v-if="selectedTask.failed > 0" class="cl-fail-text">失败 {{ selectedTask.failed }}</span>
-                    <span v-if="selectedTask.success > 0">本轮新增 {{ selectedTask.success }}</span>
-                    <span v-if="selectedTask.round > 0">自动重试 {{ selectedTask.round }} / 2</span>
-                    <button class="cl-link cl-danger" type="button" :disabled="abortingUrl === selected.bookUrl" @click="abortTask(selected.bookUrl)">{{ abortingUrl === selected.bookUrl ? '中断中' : '中断' }}</button>
+                    <button
+                      v-if="selectedTask.detached"
+                      class="cl-link"
+                      type="button"
+                      @click="refreshData(false)"
+                    >刷新状态</button>
+                    <button
+                      class="cl-link cl-danger"
+                      type="button"
+                      :disabled="abortingUrl === selected.bookUrl || selectedTask.stopping"
+                      @click="abortTask(selected.bookUrl)"
+                    >{{ abortingUrl === selected.bookUrl || selectedTask.stopping ? '停止中…' : '中断' }}</button>
+                  </div>
+                </section>
+
+                <section v-else-if="selectedOutcome" class="cl-rescue" role="status">
+                  <div class="cl-rescue-head">
+                    <strong>{{ selectedOutcome.stopReason === 'local_error' ? '本地写入异常，任务已停止' : '检测到书源异常，已自动熔断停止' }}</strong>
+                    <button class="cl-link" type="button" @click="dismissOutcome(selected.bookUrl)">知道了</button>
+                  </div>
+                  <p class="cl-rescue-msg">{{ selectedOutcome.circuitReason }}</p>
+                  <p class="cl-rescue-meta">
+                    本轮新增 {{ selectedOutcome.newlyCached }} 章 · 失败 {{ selectedOutcome.failed }} 章 · 剩余 {{ selectedOutcome.unattempted }} 章未请求
+                  </p>
+                  <div class="cl-rescue-actions">
+                    <button
+                      v-if="canSwitchSource && selectedOutcome.stopReason !== 'local_error'"
+                      class="cl-rescue-primary"
+                      type="button"
+                      @click="sourcePanelOpen = true"
+                    >换书源</button>
+                    <button
+                      v-if="detailFailed > 0"
+                      class="cl-rescue-btn"
+                      type="button"
+                      :disabled="clearingFailures"
+                      @click="clearFailedRecords(selected)"
+                    >清除失败记录</button>
+                    <button
+                      v-if="detailFailed > 0"
+                      class="cl-rescue-btn"
+                      type="button"
+                      @click="retryAllFailed(selected)"
+                    >重试失败章</button>
                   </div>
                 </section>
 
@@ -237,12 +297,20 @@
                 <section v-if="selected.failedCount > 0" class="cl-block">
                   <div class="cl-block-head">
                     <h4>失败章节</h4>
-                    <button
-                      class="cl-link"
-                      type="button"
-                      :disabled="detailBusy"
-                      @click="retryAllFailed(selected)"
-                    >全部重试</button>
+                    <div class="cl-fail-head-actions">
+                      <button
+                        class="cl-link"
+                        type="button"
+                        :disabled="detailBusy || clearingFailures"
+                        @click="clearFailedRecords(selected)"
+                      >清除失败记录</button>
+                      <button
+                        class="cl-link"
+                        type="button"
+                        :disabled="detailBusy"
+                        @click="retryAllFailed(selected)"
+                      >全部重试</button>
+                    </div>
                   </div>
                   <div class="cl-fail-list">
                     <div v-for="entry in selected.failedChapters" :key="entry.url" class="cl-fail-row">
@@ -280,6 +348,8 @@
                     <button class="cl-ghost" type="button" @click="moreOpen = !moreOpen">更多</button>
                     <div v-if="moreOpen" class="cl-menu is-right">
                       <button type="button" :disabled="selected.failedCount === 0 || detailBusy" @click="retryAllFailed(selected)">重试失败章节</button>
+                      <button type="button" :disabled="selected.failedCount === 0 || detailBusy || clearingFailures" @click="clearFailedRecords(selected)">清除失败记录</button>
+                      <button v-if="canSwitchSource" type="button" :disabled="switchingSource" @click="openSourcePanelFromMenu">换书源</button>
                       <button class="cl-danger" type="button" :disabled="detailBusy" @click="clearCache(selected)">清空本地缓存</button>
                     </div>
                   </div>
@@ -309,10 +379,35 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
-import { deleteBookCache } from '../api/bookshelf'
+import { deleteBookCache, saveBookProgress, setBookSource } from '../api/bookshelf'
+import { isWebUiMode } from '../api/transport'
 import BookCover from './BookCover.vue'
-import { cacheBookSSE, cancelCacheBook, getCacheManifest, getCacheOverview } from '../api/cache'
-import type { CacheBookOverview, CacheChapterEntry, CacheFailedEntry, CacheManifest } from '../types'
+import CacheSourceSwitchPanel from './CacheSourceSwitchPanel.vue'
+import {
+  cacheBookSSE,
+  cancelCacheBook,
+  clearCacheFailures,
+  getActiveCacheTasks,
+  getCacheManifest,
+  getCacheOverview,
+} from '../api/cache'
+import {
+  applyCancelRequestResult,
+  applyNewlyCachedCount,
+  cacheTaskProcessedPercent,
+  shouldShowRescueBanner,
+  type CacheTaskOutcomeBanner,
+  type CacheTaskViewState,
+} from '../utils/cacheProgress'
+import { resolveStrictChapterIndexByTitle } from '../utils/chapterMatch'
+import type {
+  CacheBookOverview,
+  CacheChapterEntry,
+  CacheFailedEntry,
+  CacheManifest,
+  CacheStopReason,
+  SearchBook,
+} from '../types'
 import type { SseLike } from '../api/sse'
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -325,13 +420,7 @@ type FilterKey = 'all' | 'active' | 'working' | 'done'
 type SortKey = 'smart' | 'recent' | 'missing' | 'name' | 'shelf'
 type ChapterTab = 'missing' | 'cached' | 'all'
 
-interface TaskState {
-  total: number
-  cached: number
-  success: number
-  failed: number
-  round: number
-}
+type TaskState = CacheTaskViewState
 
 interface TaskOptions {
   bookUrl: string
@@ -345,9 +434,8 @@ interface TaskOptions {
 
 interface TaskStream {
   stream: SseLike
-  round: number
-  timer: number | null
   options: TaskOptions
+  baseBookCachedCount: number
 }
 
 const overview = ref<CacheBookOverview[]>([])
@@ -363,6 +451,11 @@ const listRef = ref<HTMLElement | null>(null)
 const chapterSectionRef = ref<HTMLElement | null>(null)
 const abortingUrl = ref<string | null>(null)
 const overwriteCached = ref(false)
+const clearingFailures = ref(false)
+const sourcePanelOpen = ref(false)
+const switchingSource = ref(false)
+const taskOutcomes = ref<Record<string, CacheTaskOutcomeBanner>>({})
+const canSwitchSource = computed(() => !isWebUiMode() && !!selected.value && !!selected.value.origin && !selected.value.origin.startsWith('loc_'))
 
 const manifest = ref<CacheManifest | null>(null)
 const manifestLoading = ref(false)
@@ -379,6 +472,7 @@ const streams = new Map<string, TaskStream>()
 
 const selected = computed(() => overview.value.find((book) => book.bookUrl === selectedUrl.value) ?? null)
 const selectedTask = computed(() => (selectedUrl.value ? tasks.value[selectedUrl.value] ?? null : null))
+const selectedOutcome = computed(() => (selectedUrl.value ? taskOutcomes.value[selectedUrl.value] ?? null : null))
 const detailBusy = computed(() => !!selectedTask.value)
 
 const summaryText = computed(() => {
@@ -478,7 +572,12 @@ const detailSub = computed(() => {
   if (!detailTotal.value) return '目录尚未同步'
   return detailMissing.value > 0 ? `还缺 ${detailMissing.value} 章` : '已全部缓存'
 })
-const taskLabel = computed(() => (selectedTask.value?.round ? `缓存任务 第 ${selectedTask.value.round} 轮重试` : '缓存任务进行中'))
+const taskLabel = computed(() => {
+  if (!selectedTask.value) return '缓存任务进行中'
+  if (selectedTask.value.stopping) return '正在安全停止任务…'
+  if (selectedTask.value.detached) return '后台缓存任务运行中'
+  return '缓存任务进行中'
+})
 
 function displayCached(book: CacheBookOverview) {
   return Math.min(book.cachedChapterCount, book.totalChapterCount)
@@ -538,8 +637,7 @@ function formatRelative(timestamp: number) {
 }
 
 function taskPercent(task: TaskState) {
-  if (!task.total) return 0
-  return Math.min(100, Math.round(((task.cached + task.failed) / task.total) * 100))
+  return cacheTaskProcessedPercent(task)
 }
 
 function resetChapterView() {
@@ -593,6 +691,35 @@ function close() {
   emit('update:modelValue', false)
 }
 
+async function syncActiveTasks() {
+  try {
+    const active = await getActiveCacheTasks()
+    const next: Record<string, TaskState> = {}
+    // 保留本窗口已连接的 SSE 实时任务，同时补入关窗重开后的后台快照。
+    for (const [url, state] of Object.entries(tasks.value)) {
+      if (streams.has(url)) next[url] = state
+    }
+    for (const snap of active) {
+      if (streams.has(snap.bookUrl)) continue
+      next[snap.bookUrl] = {
+        taskId: snap.taskId,
+        total: snap.total,
+        cached: snap.cached,
+        initialCached: snap.initialCached,
+        success: snap.success,
+        newlyCached: snap.newlyCached,
+        failed: snap.failed,
+        processed: snap.processed,
+        stopping: snap.status === 'stopping',
+        detached: true,
+      }
+    }
+    tasks.value = next
+  } catch {
+    // 忽略后台快照同步失败，不阻塞概览显示。
+  }
+}
+
 async function refreshData(showSpinner = false) {
   const token = ++cacheOverviewToken
   if (showSpinner) loading.value = true
@@ -603,6 +730,7 @@ async function refreshData(showSpinner = false) {
     shelfStore.setCachedChapterCounts(new Map(
       list.map((book) => [book.bookUrl, Math.min(book.cachedChapterCount, book.totalChapterCount)]),
     ))
+    await syncActiveTasks()
   } catch {
     appStore.showToast('缓存信息读取失败', 'error')
   } finally {
@@ -629,10 +757,26 @@ function mergeOverview(list: CacheBookOverview[]) {
   })
 }
 
-function startTask(options: TaskOptions, round = 0) {
+function startTask(options: TaskOptions) {
   const bookUrl = options.bookUrl
   closeTask(bookUrl)
-  tasks.value = { ...tasks.value, [bookUrl]: { total: 0, cached: 0, success: 0, failed: 0, round } }
+  dismissOutcome(bookUrl)
+  const bookSnapshot = overview.value.find((item) => item.bookUrl === bookUrl)
+  const baseBookCachedCount = bookSnapshot ? displayCached(bookSnapshot) : 0
+  tasks.value = {
+    ...tasks.value,
+    [bookUrl]: {
+      total: 0,
+      cached: 0,
+      initialCached: 0,
+      success: 0,
+      newlyCached: 0,
+      failed: 0,
+      processed: 0,
+      stopping: false,
+      detached: false,
+    },
+  }
 
   const stream = cacheBookSSE({
     bookUrl,
@@ -643,34 +787,73 @@ function startTask(options: TaskOptions, round = 0) {
     overwrite: options.overwrite,
   })
 
-  const record: TaskStream = { stream, round, timer: null, options }
+  const record: TaskStream = { stream, options, baseBookCachedCount }
 
   stream.onmessage = (event) => {
-    const data = event.data as { totalChapters?: number; cachedCount?: number; successCount?: number; failedCount?: number }
+    const data = event.data as {
+      taskId?: string
+      totalChapters?: number
+      cachedCount?: number
+      initialCachedCount?: number
+      successCount?: number
+      newlyCachedCount?: number
+      failedCount?: number
+      processedCount?: number
+    }
+    const success = data.successCount ?? 0
+    const failed = data.failedCount ?? 0
+    const newlyCached = data.newlyCachedCount ?? success
+    const processed = data.processedCount ?? (success + failed)
+    const prev = tasks.value[bookUrl]
     tasks.value = {
       ...tasks.value,
       [bookUrl]: {
+        taskId: data.taskId ?? prev?.taskId,
         total: data.totalChapters ?? 0,
         cached: data.cachedCount ?? 0,
-        success: data.successCount ?? 0,
-        failed: data.failedCount ?? 0,
-        round,
+        initialCached: data.initialCachedCount ?? 0,
+        success,
+        newlyCached,
+        failed,
+        processed,
+        stopping: prev?.stopping ?? false,
+        detached: false,
       },
+    }
+    // 顶部总览仅按「真正首次新增落盘」的章节实时递增，覆写或失败绝不虚增。
+    const book = overview.value.find((item) => item.bookUrl === bookUrl)
+    if (book) {
+      book.cachedChapterCount = applyNewlyCachedCount(
+        record.baseBookCachedCount,
+        newlyCached,
+        book.totalChapterCount,
+      )
     }
   }
 
   stream.addEventListener('end', (event) => {
-    const data = event.data as { failedCount?: number; failedUrls?: string[]; aborted?: boolean }
-    const failed = data.failedCount ?? 0
-    if (!data.aborted && failed > 0 && round < 2) {
-      // selected 只重试本轮真正失败的章节，不能把整批再抓一遍。
-      const retry = options.mode === 'selected'
-        ? (data.failedUrls?.length ? { ...options, chapterUrls: data.failedUrls } : null)
-        : { ...options, mode: 'failed' as const, count: 0 }
-      if (retry) {
-        record.timer = window.setTimeout(() => startTask(retry, round + 1), 1200)
-        return
+    const data = event.data as {
+      failedCount?: number
+      newlyCachedCount?: number
+      unattemptedCount?: number
+      aborted?: boolean
+      stopReason?: CacheStopReason
+      circuitReason?: string | null
+    }
+    // 彻底移除无门槛自动 2 轮重试：熔断或失败后停在原地，把换源/清理/重试决策交还用户。
+    if (shouldShowRescueBanner(data.stopReason)) {
+      const reason = data.circuitReason || '检测到连续异常，任务已自动熔断停止'
+      taskOutcomes.value = {
+        ...taskOutcomes.value,
+        [bookUrl]: {
+          stopReason: data.stopReason as CacheStopReason,
+          circuitReason: reason,
+          newlyCached: data.newlyCachedCount ?? 0,
+          failed: data.failedCount ?? 0,
+          unattempted: data.unattemptedCount ?? 0,
+        },
       }
+      appStore.showToast(reason, 'warning')
     }
     finishTask(bookUrl)
   })
@@ -704,30 +887,159 @@ function finishTask(bookUrl: string, keepSelection = false) {
 function closeTask(bookUrl: string) {
   const record = streams.get(bookUrl)
   if (!record) return
-  if (record.timer) window.clearTimeout(record.timer)
   record.stream.close()
   streams.delete(bookUrl)
 }
 
+function dismissOutcome(bookUrl: string) {
+  if (!taskOutcomes.value[bookUrl]) return
+  const next = { ...taskOutcomes.value }
+  delete next[bookUrl]
+  taskOutcomes.value = next
+}
+
 async function abortTask(bookUrl: string) {
-  const record = streams.get(bookUrl)
-  if (!record || abortingUrl.value === bookUrl) return
+  const current = tasks.value[bookUrl]
+  if (!current || current.stopping || abortingUrl.value === bookUrl) return
+  const requestedTaskId = current.taskId
   abortingUrl.value = bookUrl
-  // 正处于自动重试等待时后端已无任务，取消标志会返回 false。
-  if (record.timer) {
-    window.clearTimeout(record.timer)
-    record.timer = null
+  let failedToSend = false
+  const result = await cancelCacheBook(bookUrl, requestedTaskId).catch(() => {
+    failedToSend = true
+    return null
+  })
+  if (abortingUrl.value === bookUrl) abortingUrl.value = null
+  const latest = tasks.value[bookUrl]
+  if (!latest) return
+  const updated = applyCancelRequestResult(latest, requestedTaskId, result)
+  if (updated) {
+    tasks.value = {
+      ...tasks.value,
+      [bookUrl]: updated,
+    }
   }
-  const result = await cancelCacheBook(bookUrl).catch(() => null)
-  if (!streams.has(bookUrl)) return
   if (!result?.cancelled) {
-    // 后端还没登记任务时取消会返回 false；提示用户稍后再试，不要假装已中断。
-    appStore.showToast('任务尚未开始，请稍后再试', 'warning')
-    abortingUrl.value = null
+    if (failedToSend) {
+      appStore.showToast('取消请求发送失败，请重试中断', 'warning')
+    } else {
+      // 后端任务可能尚未登记或刚刚结束，同步一次快照而不锁死中断按钮。
+      await refreshData()
+      if (selectedUrl.value === bookUrl) await loadManifest(bookUrl)
+    }
     return
   }
-  // 等后端 end 事件把已抓章节落账后再刷新，避免读到半截状态。
-  record.timer = window.setTimeout(() => finishTask(bookUrl), 15000)
+  // 失联快照任务（关窗重开恢复）没有本地 SSE end 事件，短暂等待后端收尾后同步磁盘状态。
+  if (latest.detached) {
+    window.setTimeout(() => {
+      void refreshData().then(() => {
+        if (selectedUrl.value === bookUrl) void loadManifest(bookUrl)
+      })
+    }, 600)
+  }
+}
+
+async function clearFailedRecords(book: CacheBookOverview) {
+  moreOpen.value = false
+  if (tasks.value[book.bookUrl] || clearingFailures.value) return
+  clearingFailures.value = true
+  try {
+    const res = await clearCacheFailures(book.bookUrl)
+    dismissOutcome(book.bookUrl)
+    appStore.showToast(
+      res.cleared > 0 ? `已清除 ${res.cleared} 条失败记录（已缓存正文不受影响）` : '暂无可清除的失败记录',
+      'success',
+    )
+    await refreshData()
+    if (selectedUrl.value === book.bookUrl) await loadManifest(book.bookUrl)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '清除失败记录失败'
+    appStore.showToast(message, 'error')
+  } finally {
+    clearingFailures.value = false
+  }
+}
+
+function toggleSourcePanel() {
+  sourcePanelOpen.value = !sourcePanelOpen.value
+  moreOpen.value = false
+}
+
+function openSourcePanelFromMenu() {
+  moreOpen.value = false
+  sourcePanelOpen.value = true
+}
+
+async function handleSwitchSource(candidate: SearchBook, cleanOldCache: boolean) {
+  const current = selected.value
+  if (!current || switchingSource.value) return
+  switchingSource.value = true
+  const oldBookUrl = current.bookUrl
+  const shelfBook = shelfStore.books.find((item) => item.bookUrl === oldBookUrl)
+  const previousDurTitle = shelfBook?.durChapterTitle
+  try {
+    const updated = await setBookSource({
+      bookUrl: oldBookUrl,
+      newUrl: candidate.bookUrl,
+      bookSourceUrl: candidate.origin,
+      name: shelfBook?.name ?? current.name,
+      author: shelfBook?.author ?? current.author,
+      coverUrl: shelfBook?.coverUrl ?? current.coverUrl,
+      intro: shelfBook?.intro,
+      kind: shelfBook?.kind,
+      latestChapterTitle: shelfBook?.latestChapterTitle,
+      durChapterIndex: shelfBook?.durChapterIndex,
+      durChapterTitle: shelfBook?.durChapterTitle,
+      durChapterPos: shelfBook?.durChapterPos,
+      durChapterTime: shelfBook?.durChapterTime,
+      cleanOldCache,
+    })
+
+    // 后端已在终态提交屏障内停掉旧任务；清理前端残留订阅、任务态与旧救生条。
+    closeTask(oldBookUrl)
+    if (tasks.value[oldBookUrl]) {
+      const nextTasks = { ...tasks.value }
+      delete nextTasks[oldBookUrl]
+      tasks.value = nextTasks
+    }
+    if (abortingUrl.value === oldBookUrl) abortingUrl.value = null
+    dismissOutcome(oldBookUrl)
+    sourcePanelOpen.value = false
+
+    await shelfStore.fetchBooks({ prefetch: false }).catch(() => undefined)
+    await refreshData()
+    selectedUrl.value = updated.bookUrl
+    await loadManifest(updated.bookUrl)
+
+    const sourceName = updated.originName || updated.origin || candidate.origin
+    if (!manifest.value) {
+      appStore.showToast(`已切换到 ${sourceName}，目录待重试`, 'warning')
+      return
+    }
+
+    // 仅在存在唯一可信标题匹配时静默校准阅读索引；重名/缺章保留旧索引等待阅读页校准。
+    if (previousDurTitle && manifest.value.chapters.length) {
+      const matched = resolveStrictChapterIndexByTitle(manifest.value.chapters, previousDurTitle)
+      if (matched !== null && matched !== (updated.durChapterIndex ?? 0)) {
+        await saveBookProgress({
+          bookUrl: updated.bookUrl,
+          index: matched,
+          position: updated.durChapterPos ?? 0,
+        }).catch(() => undefined)
+      }
+    }
+
+    appStore.showToast(
+      cleanOldCache
+        ? `已切换到 ${sourceName} 并清理旧源缓存，可点击「补全缺失」开始缓存`
+        : `已切换到 ${sourceName}，可点击「补全缺失」开始缓存`,
+      'success',
+    )
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '切换书源失败'
+    appStore.showToast(`换源失败：${message}`, 'error')
+  } finally {
+    switchingSource.value = false
+  }
 }
 
 function cacheMissing(count: number) {
@@ -835,6 +1147,7 @@ watch(
     if (bookUrl === previous) return
     manifestToken += 1
     manifest.value = null
+    sourcePanelOpen.value = false
     resetChapterView()
     if (bookUrl) void loadManifest(bookUrl)
   },
@@ -850,6 +1163,7 @@ watch(
     if (!visible) {
       menuOpen.value = false
       moreOpen.value = false
+      sourcePanelOpen.value = false
       mobileDetail.value = false
       return
     }
@@ -862,9 +1176,8 @@ watch(
 )
 
 onUnmounted(() => {
-  // 弹窗销毁只断开事件通道，后端任务继续跑；本次进度不保留，重开后按磁盘清单刷新。
+  // 弹窗销毁只断开事件通道，后端任务继续跑；重开弹窗经 getActiveCacheTasks 同步快照。
   for (const record of streams.values()) {
-    if (record.timer) window.clearTimeout(record.timer)
     record.stream.close()
   }
   streams.clear()
@@ -1345,6 +1658,113 @@ onUnmounted(() => {
 
 .cl-book-head-text {
   min-width: 0;
+  flex: 1;
+}
+
+.cl-head-switch {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border: 1px solid var(--cl-divider);
+  border-radius: 8px;
+  background: var(--cl-control);
+  color: var(--color-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cl-head-switch:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.cl-head-switch:focus-visible,
+.cl-rescue-primary:focus-visible,
+.cl-rescue-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.cl-head-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cl-rescue {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border: 1px solid color-mix(in srgb, var(--color-danger) 32%, var(--cl-divider));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-danger) 7%, var(--cl-control));
+  line-height: 1.5;
+}
+
+.cl-rescue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+  color: var(--color-danger);
+}
+
+.cl-rescue-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text);
+}
+
+.cl-rescue-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cl-rescue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.cl-rescue-primary {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--color-primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cl-rescue-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--cl-divider);
+  border-radius: 8px;
+  background: var(--cl-surface);
+  color: var(--color-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cl-rescue-btn:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+}
+
+.cl-rescue-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cl-fail-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .cl-book-head-text h3 {

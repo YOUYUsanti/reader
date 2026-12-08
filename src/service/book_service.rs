@@ -2922,6 +2922,8 @@ impl BookService {
             false,
             None,
             cancel,
+            false,
+            None,
         )
         .await
     }
@@ -2951,11 +2953,17 @@ impl BookService {
             false,
             on_stage,
             None,
+            false,
+            None,
         )
         .await
     }
 
     /// 统一实现。`ignore_cache` 为真时跳过缓存命中检查，抓取成功后覆盖旧正文。
+    /// `reject_non_2xx` 为真时（批量缓存链路），末次仍非 2xx 直接拒收而不交给解析层，
+    /// 避免 403/429 风控页被规则抽出文本写入本地缓存，同时把精确 HTTP 状态交给熔断器。
+    /// `commit_lock` 用于与任务终态屏障同步：写盘前在锁内复核取消状态，防止已停任务回写。
+    #[allow(clippy::too_many_arguments)]
     async fn get_content_inner(
         &self,
         user_ns: &str,
@@ -2966,6 +2974,8 @@ impl BookService {
         ignore_cache: bool,
         on_stage: Option<&(dyn Fn(ContentLoadStage) + Send + Sync)>,
         cancel: Option<&CancelSignal>,
+        reject_non_2xx: bool,
+        commit_lock: Option<&Arc<Mutex<()>>>,
     ) -> Result<String, AppError> {
         const MAX_CONTENT_PAGES: usize = 100;
         if is_cancelled(cancel) {
@@ -3033,6 +3043,19 @@ impl BookService {
                 // 请求失败就是失败, 没有可兜底的内容。
                 Err(e) => return Err(e),
             };
+            if reject_non_2xx && !res.is_successful {
+                let retry_after = res
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let detail = match retry_after {
+                    Some(ra) => format!("HTTP {} (Retry-After: {})", res.status, ra),
+                    None => format!("HTTP {}", res.status),
+                };
+                return Err(AppError::BadRequest(detail));
+            }
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
             // 正文规则里往往会触发书源脚本与段评请求, 这是最耗时的一步
             notify(ContentLoadStage::Parsing);
@@ -3077,15 +3100,27 @@ impl BookService {
         // 与 Legado 的“去除重复标题”对应，只剥离开头第一个标题块。
         all_content = strip_leading_content_title(&all_content, chapter_title);
         if !all_content.is_empty() {
+            if is_cancelled(cancel) {
+                return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+            }
             notify(ContentLoadStage::Caching);
-            let put_result = self
-                .cache
-                .put(user_ns, &book_key, chapter_url, &all_content)
-                .await;
-            if ignore_cache {
-                // 覆盖路径必须先抓后写：写失败时旧正文仍在，若继续当成功会
-                // 让上层误以为覆盖完成。这里必须把错误抛出去。
-                put_result.map_err(|e| AppError::Internal(e.into()))?;
+            let put_result = if let Some(lock) = commit_lock {
+                let _commit_guard = lock.lock().await;
+                if is_cancelled(cancel) {
+                    return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+                }
+                self.cache
+                    .put(user_ns, &book_key, chapter_url, &all_content)
+                    .await
+            } else {
+                self.cache
+                    .put(user_ns, &book_key, chapter_url, &all_content)
+                    .await
+            };
+            if ignore_cache || reject_non_2xx {
+                // 覆盖与批量缓存路径不能吞掉本地写盘错：磁盘满/权限错误必须上抛，
+                // 让熔断器立即按本地 IO 错误停机，而不是误导用户去换书源。
+                put_result.map_err(|e| AppError::Internal(anyhow::anyhow!("写入本地缓存失败: {e}")))?;
             } else if let Err(err) = put_result {
                 tracing::warn!("写入章节缓存失败(本次仍返回抓取结果): {err}");
             }
@@ -3422,6 +3457,70 @@ impl BookService {
             manifest.updated_at = now_millis();
             let _ = self.save_cache_manifest(user_ns, &manifest).await;
         }
+    }
+
+    /// 仅清除失败记录元数据（全部或指定章节），绝不触碰已缓存的 `.txt`/`.count` 文件。
+    pub async fn clear_all_or_selected_cache_failures(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        chapter_urls: Option<&[String]>,
+    ) -> Result<usize, AppError> {
+        let manifest_lock = self.cache_manifest_lock(user_ns, book_url).await;
+        let _manifest_guard = manifest_lock.lock().await;
+        let Some(mut manifest) = self.load_cache_manifest(user_ns, book_url).await? else {
+            return Ok(0);
+        };
+        let before = manifest.failed.len();
+        match chapter_urls {
+            Some(urls) if !urls.is_empty() => {
+                manifest
+                    .failed
+                    .retain(|entry| !urls.iter().any(|url| url == &entry.url));
+            }
+            _ => {
+                manifest.failed.clear();
+            }
+        }
+        let cleared = before.saturating_sub(manifest.failed.len());
+        if cleared > 0 {
+            manifest.updated_at = now_millis();
+            self.save_cache_manifest(user_ns, &manifest).await?;
+        }
+        Ok(cleared)
+    }
+
+    pub async fn quarantine_book_cache(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        self.cache
+            .quarantine_book(user_ns, &md5_hex(book_url))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))
+    }
+
+    pub async fn restore_quarantined_book_cache(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        quarantine_path: &Path,
+    ) -> Result<(), AppError> {
+        self.cache
+            .restore_quarantined_book(user_ns, &md5_hex(book_url), quarantine_path)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))
+    }
+
+    pub async fn remove_quarantined_book_cache(
+        &self,
+        quarantine_path: &Path,
+    ) -> Result<(), AppError> {
+        self.cache
+            .remove_quarantined_book(quarantine_path)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))
     }
 
     /// 批量记录失败章节。`overwrite` 表示这一轮是覆盖式抓取：
@@ -4411,19 +4510,51 @@ impl BookService {
         chapter_url: &str,
         refresh: bool,
     ) -> Result<(), AppError> {
+        self.cache_chapter_cancellable(user_ns, book_url, source, chapter_url, refresh, None, None)
+            .await
+    }
+
+    pub async fn cache_chapter_cancellable(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        refresh: bool,
+        cancel: Option<&CancelSignal>,
+        commit_lock: Option<&Arc<Mutex<()>>>,
+    ) -> Result<(), AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         let book_key = md5_hex(book_url);
         if refresh {
-            let _ = self.cache.remove(user_ns, &book_key, chapter_url).await;
+            if let Some(lock) = commit_lock {
+                let _guard = lock.lock().await;
+                if is_cancelled(cancel) {
+                    return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+                }
+                let _ = self.cache.remove(user_ns, &book_key, chapter_url).await;
+            } else {
+                let _ = self.cache.remove(user_ns, &book_key, chapter_url).await;
+            }
         }
         // 缓存走**完整解析**, 与阅读时未命中的那一趟完全一致(含 jsLib 与段评插件)。
-        // 缓存命中后阅读不再联网, 所以这里存的必须就是"之后要读到的那份正文";
-        // 为省时间跳过书源脚本会让段评标记缺失, 而且这份纯正文会被当成最终结果。
+        // 批量缓存链路额外开启 `reject_non_2xx` 并透传 `cancel` 与 `commit_lock`。
         let content = self
-            .get_content_with_stage(user_ns, book_url, source, chapter_url, None, None)
+            .get_content_inner(
+                user_ns,
+                book_url,
+                source,
+                chapter_url,
+                None,
+                false,
+                None,
+                cancel,
+                true,
+                commit_lock,
+            )
             .await?;
-        // 以「缓存是否真的落盘」为准：空正文不会被写入缓存（见 get_content_with_stage
-        // 里的非空判断）。若仍未落盘就报错计入失败数，否则进度会把没缓存的
-        // 章节算作成功，且下次缓存时这些章又被判为未缓存。
         if content.trim().is_empty()
             || !self.is_chapter_cached(user_ns, book_url, chapter_url).await
         {
@@ -4442,8 +4573,35 @@ impl BookService {
         source: &BookSource,
         chapter_url: &str,
     ) -> Result<(), AppError> {
+        self.cache_chapter_overwrite_cancellable(user_ns, book_url, source, chapter_url, None, None)
+            .await
+    }
+
+    pub async fn cache_chapter_overwrite_cancellable(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        cancel: Option<&CancelSignal>,
+        commit_lock: Option<&Arc<Mutex<()>>>,
+    ) -> Result<(), AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR)));
+        }
         let content = self
-            .get_content_inner(user_ns, book_url, source, chapter_url, None, true, None, None)
+            .get_content_inner(
+                user_ns,
+                book_url,
+                source,
+                chapter_url,
+                None,
+                true,
+                None,
+                cancel,
+                true,
+                commit_lock,
+            )
             .await?;
         if content.trim().is_empty()
             || !self.is_chapter_cached(user_ns, book_url, chapter_url).await

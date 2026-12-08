@@ -2,7 +2,7 @@ use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSource, cache_manifest::{CacheFailedEntry, CacheManifest}, search::SearchBook};
-use crate::service::book_service::BookService;
+use crate::service::book_service::{BookService, CANCELLED_ERR};
 use crate::service::local_epub_book::{
     is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
     MAX_EPUB_UPLOAD_BYTES,
@@ -20,7 +20,7 @@ use futures::stream::{self, FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -201,57 +201,237 @@ pub struct CacheBookRequest {
     overwrite: Option<bool>,
 }
 
-/// 运行中的整书缓存任务，按 bookUrl 登记，供 cancel_cache_book 中断。
-static CACHE_BOOK_CANCELLATIONS: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+/// 缓存任务实时快照，供弹窗重开时恢复运行态显示。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheTaskSnapshot {
+    pub task_id: String,
+    pub book_url: String,
+    pub status: String,
+    pub total: usize,
+    pub cached: usize,
+    pub initial_cached: usize,
+    pub success: usize,
+    pub newly_cached: usize,
+    pub failed: usize,
+    pub processed: usize,
+    pub stop_reason: Option<String>,
+    pub circuit_reason: Option<String>,
+}
+
+struct CacheTaskEntry {
+    task_id: String,
+    flag: Arc<AtomicBool>,
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
+    finished: Arc<AtomicBool>,
+    done_notify: Arc<tokio::sync::Notify>,
+    snapshot: Arc<Mutex<CacheTaskSnapshot>>,
+}
+
+/// 运行中的整书缓存任务，按 bookUrl 登记，持有取消信号、提交锁与终态屏障。
+static CACHE_BOOK_TASKS: Lazy<Mutex<HashMap<String, Arc<CacheTaskEntry>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 正在执行换源或整书缓存清理的书，阻塞新缓存启动与清理插队。
+static CACHE_SWITCHING_BOOKS: Lazy<Mutex<HashSet<String>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+/// 换源/清缓存互斥占位守卫：进入屏障前占位，防止新缓存任务在等待旧任务收尾时插队。
+struct CacheSwitchLockGuard {
+    urls: Vec<String>,
+}
+
+impl CacheSwitchLockGuard {
+    fn acquire(book_urls: &[&str]) -> Result<Self, AppError> {
+        let mut unique = Vec::new();
+        for url in book_urls {
+            if !url.trim().is_empty() && !unique.iter().any(|item| item == url) {
+                unique.push((*url).to_string());
+            }
+        }
+        let mut switching = CACHE_SWITCHING_BOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for url in &unique {
+            if switching.contains(url) {
+                return Err(AppError::BadRequest(
+                    "该书正在切换书源或清理缓存，请稍候完成后再试".to_string(),
+                ));
+            }
+        }
+        for url in &unique {
+            switching.insert(url.clone());
+        }
+        Ok(Self { urls: unique })
+    }
+}
+
+impl Drop for CacheSwitchLockGuard {
+    fn drop(&mut self) {
+        let mut switching = CACHE_SWITCHING_BOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for url in &self.urls {
+            switching.remove(url);
+        }
+    }
+}
+
+fn is_book_cache_busy(book_url: &str) -> bool {
+    let switching = CACHE_SWITCHING_BOOKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(book_url);
+    if switching {
+        return true;
+    }
+    CACHE_BOOK_TASKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(book_url)
+        .map(|entry| !entry.finished.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
 
 /// 删除书源前中断这些书正在运行的整书缓存任务。
 /// 否则任务会在缓存目录被删掉后继续写回正文，删源看起来没有清干净。
 pub(crate) fn cancel_cache_tasks_for_books(book_urls: &[String]) -> usize {
     let mut cancelled = 0usize;
-    if let Ok(tasks) = CACHE_BOOK_CANCELLATIONS.lock() {
+    if let Ok(tasks) = CACHE_BOOK_TASKS.lock() {
         for book_url in book_urls {
-            if let Some(flag) = tasks.get(book_url) {
-                flag.store(true, Ordering::Relaxed);
+            if let Some(entry) = tasks.get(book_url) {
+                entry.flag.store(true, Ordering::SeqCst);
+                if let Ok(mut snap) = entry.snapshot.lock() {
+                    snap.status = "stopping".to_string();
+                }
                 cancelled += 1;
             }
         }
     }
     cancelled
 }
-/// 缓存任务的取消登记守卫。任务结束或提前返回时自动注销自己。
-///
-/// 登记必须发生在抓目录之前：目录请求可能要几十秒，用户在这段时间点中断，
-/// 若还没登记就会查不到任务，界面以为已中断而后台照常开始缓存。
+
+/// 取消指定书籍的活动缓存任务并等待其越过终态提交屏障（含最终清单落盘）。
+async fn cancel_and_wait_cache_task(
+    book_url: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, AppError> {
+    let entry = CACHE_BOOK_TASKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(book_url)
+        .cloned();
+    let Some(entry) = entry else {
+        return Ok(false);
+    };
+    entry.flag.store(true, Ordering::SeqCst);
+    if let Ok(mut snap) = entry.snapshot.lock() {
+        snap.status = "stopping".to_string();
+    }
+    let wait_future = async {
+        loop {
+            let notified = entry.done_notify.notified();
+            if entry.finished.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout(timeout, wait_future)
+        .await
+        .map_err(|_| {
+            AppError::BadRequest(
+                "等待旧缓存任务安全停止超时，请稍后再试".to_string(),
+            )
+        })?;
+    Ok(true)
+}
+
+/// 缓存任务的登记与终态屏障守卫。任务结束（含写完最终清单）后 Drop，
+/// 自动注销登记、标记终态并唤醒等待中的换源/清理屏障。
 struct CacheCancellationGuard {
     book_url: String,
-    flag: Arc<AtomicBool>,
+    entry: Arc<CacheTaskEntry>,
 }
 
 impl CacheCancellationGuard {
-    fn register(book_url: &str) -> Self {
-        let flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut tasks) = CACHE_BOOK_CANCELLATIONS.lock() {
-            if let Some(previous) = tasks.insert(book_url.to_string(), flag.clone()) {
-                previous.store(true, Ordering::Relaxed);
+    fn register(book_url: &str) -> Result<Self, AppError> {
+        let switching = CACHE_SWITCHING_BOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(book_url);
+        if switching {
+            return Err(AppError::BadRequest(
+                "该书正在切换书源或清理缓存，请稍后再试".to_string(),
+            ));
+        }
+        let mut tasks = CACHE_BOOK_TASKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = tasks.get(book_url) {
+            if !existing.finished.load(Ordering::Acquire) {
+                return Err(AppError::BadRequest(
+                    "该书已有缓存任务正在进行中".to_string(),
+                ));
             }
         }
-        Self {
+        let task_id = uuid::Uuid::new_v4().simple().to_string();
+        let entry = Arc::new(CacheTaskEntry {
+            task_id: task_id.clone(),
+            flag: Arc::new(AtomicBool::new(false)),
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            finished: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(tokio::sync::Notify::new()),
+            snapshot: Arc::new(Mutex::new(CacheTaskSnapshot {
+                task_id,
+                book_url: book_url.to_string(),
+                status: "running".to_string(),
+                total: 0,
+                cached: 0,
+                initial_cached: 0,
+                success: 0,
+                newly_cached: 0,
+                failed: 0,
+                processed: 0,
+                stop_reason: None,
+                circuit_reason: None,
+            })),
+        });
+        tasks.insert(book_url.to_string(), entry.clone());
+        Ok(Self {
             book_url: book_url.to_string(),
-            flag,
-        }
+            entry,
+        })
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.entry.flag.clone()
+    }
+
+    fn commit_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.entry.commit_lock.clone()
+    }
+
+    fn task_id(&self) -> String {
+        self.entry.task_id.clone()
+    }
+
+    fn snapshot(&self) -> Arc<Mutex<CacheTaskSnapshot>> {
+        self.entry.snapshot.clone()
     }
 }
 
 impl Drop for CacheCancellationGuard {
     fn drop(&mut self) {
-        if let Ok(mut tasks) = CACHE_BOOK_CANCELLATIONS.lock() {
+        if let Ok(mut tasks) = CACHE_BOOK_TASKS.lock() {
             if let Some(current) = tasks.get(&self.book_url) {
-                if Arc::ptr_eq(current, &self.flag) {
+                if Arc::ptr_eq(current, &self.entry) {
                     tasks.remove(&self.book_url);
                 }
             }
         }
+        self.entry.finished.store(true, Ordering::Release);
+        self.entry.done_notify.notify_waiters();
     }
 }
 
@@ -259,6 +439,17 @@ impl Drop for CacheCancellationGuard {
 #[serde(rename_all = "camelCase")]
 pub struct CancelCacheBookRequest {
     pub book_url: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearCacheFailuresRequest {
+    #[serde(alias = "url")]
+    pub book_url: Option<String>,
+    #[serde(default)]
+    pub chapter_urls: Option<Vec<String>>,
 }
 
 /// 运行中的搜索任务(多源搜索 / 单源搜索 / 可用源探测), 按前端生成的 taskId 登记,
@@ -528,6 +719,9 @@ pub struct SetBookSourceRequest {
     dur_chapter_pos: Option<i32>,
     #[serde(rename = "durChapterTime")]
     dur_chapter_time: Option<i64>,
+    /// 跨 URL 换源成功后是否顺手清理旧书源目录缓存（默认 false，保留作 #61 切回退路）。
+    #[serde(rename = "cleanOldCache")]
+    clean_old_cache: Option<bool>,
 }
 
 #[tauri::command]
@@ -1441,6 +1635,10 @@ pub async fn delete_book_cache_core(
         .or(req.url)
         .ok_or_else(|| AppError::BadRequest("bookUrl required".to_string()))?;
 
+    // 先占位并等待运行中缓存任务越过终态屏障，防止删目录后旧任务回写正文或清单。
+    let _switch_guard = CacheSwitchLockGuard::acquire(&[&book_url])?;
+    cancel_and_wait_cache_task(&book_url, std::time::Duration::from_secs(15)).await?;
+
     // Delete all chapter content cache for this book
     let deleted_content = state
         .book_service
@@ -1476,6 +1674,53 @@ pub async fn delete_book_cache(
     req: DeleteCacheRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     delete_book_cache_core(&state, req).await
+}
+
+/// 仅清除失败记录元数据（不触碰任何已缓存 `.txt` 正文文件）。
+pub async fn clear_cache_failures_core(
+    state: &AppState,
+    req: ClearCacheFailuresRequest,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    let user_ns = "default";
+    let book_url = req
+        .book_url
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("bookUrl required".to_string()))?;
+    if is_book_cache_busy(&book_url) {
+        return Err(AppError::BadRequest(
+            "当前书籍正在执行缓存或换源任务，请先等待任务结束后再清除失败记录".to_string(),
+        ));
+    }
+    let cleared = state
+        .book_service
+        .clear_all_or_selected_cache_failures(user_ns, &book_url, req.chapter_urls.as_deref())
+        .await?;
+    Ok(ApiResponse::ok(serde_json::json!({ "cleared": cleared })))
+}
+
+#[tauri::command]
+pub async fn clear_cache_failures(
+    state: tauri::State<'_, AppState>,
+    req: ClearCacheFailuresRequest,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    clear_cache_failures_core(&state, req).await
+}
+
+/// 返回当前所有仍在运行的后台缓存任务快照（供弹窗重开时同步进度状态）。
+pub async fn get_active_cache_tasks_core() -> Result<ApiResponse<Vec<CacheTaskSnapshot>>, AppError> {
+    let snapshots = CACHE_BOOK_TASKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .filter(|entry| !entry.finished.load(Ordering::Acquire))
+        .filter_map(|entry| entry.snapshot.lock().ok().map(|s| s.clone()))
+        .collect::<Vec<_>>();
+    Ok(ApiResponse::ok(snapshots))
+}
+
+#[tauri::command]
+pub async fn get_active_cache_tasks() -> Result<ApiResponse<Vec<CacheTaskSnapshot>>, AppError> {
+    get_active_cache_tasks_core().await
 }
 
 /// Search covers use the unauthenticated `public` namespace. `delete_book`
@@ -2025,6 +2270,15 @@ pub async fn set_book_source(
     state: tauri::State<'_, AppState>,
     req: SetBookSourceRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
+    set_book_source_core(&state, req).await
+}
+
+/// `set_book_source` 的核心实现：统一为阅读页、详情页、缓存管理弹窗所有入口提供
+/// 换源占位锁、旧任务终态提交屏障与同 URL 缓存隔离回滚语义。
+pub async fn set_book_source_core(
+    state: &AppState,
+    req: SetBookSourceRequest,
+) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
 
     let old_book_url = req
@@ -2041,6 +2295,16 @@ pub async fn set_book_source(
         .clone()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| AppError::BadRequest("bookSourceUrl required".to_string()))?;
+    let clean_old_cache = req.clean_old_cache.unwrap_or(false);
+
+    // 占用换源操作权（覆盖新旧两个 URL），阻止并发新缓存任务或重复换源插队。
+    let _switch_guard = CacheSwitchLockGuard::acquire(&[&old_book_url, &new_book_url])?;
+    // 无论跨 URL 还是同 URL 换规则，都先取消旧源活动缓存任务并等待其越过终态提交屏障，
+    // 堵住跨 URL 换源后旧任务继续后台狂抓并写回旧目录的竞态漏洞。
+    cancel_and_wait_cache_task(&old_book_url, std::time::Duration::from_secs(15)).await?;
+    if new_book_url != old_book_url {
+        cancel_and_wait_cache_task(&new_book_url, std::time::Duration::from_secs(15)).await?;
+    }
 
     // Prefer the shelf record (preserves reading progress); otherwise build a
     // base Book from the request so switching works for books not yet shelved.
@@ -2079,28 +2343,23 @@ pub async fn set_book_source(
         .await?
         .ok_or_else(|| AppError::BadRequest("书源不存在".to_string()))?;
 
-    // 两个书源规则可能指向同一站点、同一本书、同一章节地址，此时 bookUrl 和
-    // 章节地址都完全相同，正文缓存键（bookUrl + chapterUrl）不能区分来源。
-    // 如果这次换源只是换了 origin 而 bookUrl 没变，必须在写入新书架记录前清掉
-    // 旧源的章节缓存，否则新源会继续命中旧源正文。
-    if should_reset_chapter_cache_for_source_switch(
-        &old_book_url,
-        &new_book_url,
-        &old_origin,
-        &new_source.book_source_url,
-    ) {
-        // 先中断该书的整书缓存任务，否则任务可能在目录删掉后继续把旧源正文写回来。
-        cancel_cache_tasks_for_books(&[old_book_url.clone()]);
-        state
+    // 目标 URL 若已被书架里另一本不同书名/作者的书占用，保守拒绝，避免隐式覆盖。
+    if old_book_url != new_book_url {
+        if let Some(existing) = state
             .book_service
-            .delete_book_cache(&user_ns, &old_book_url)
-            .await?;
+            .get_shelf_book(&user_ns, &new_book_url)
+            .await?
+        {
+            let same_title = existing.name.trim() == updated.name.trim()
+                && !updated.name.trim().is_empty();
+            if !same_title {
+                return Err(AppError::BadRequest(format!(
+                    "目标书源地址已被书架中的《{}》占用",
+                    existing.name
+                )));
+            }
+        }
     }
-
-    updated.book_url = new_book_url.clone();
-    updated.origin = new_source.book_source_url.clone();
-    updated.origin_name = Some(new_source.book_source_name.clone());
-    updated.toc_url = None;
 
     // 换源前从旧书缓存读取候选, 既用于元数据回填, 也用于为新书 URL 预置缓存。
     let mut candidates_for_seed: Vec<SearchBook> = Vec::new();
@@ -2128,6 +2387,11 @@ pub async fn set_book_source(
         candidates_for_seed = candidates;
     }
 
+    updated.book_url = new_book_url.clone();
+    updated.origin = new_source.book_source_url.clone();
+    updated.origin_name = Some(new_source.book_source_name.clone());
+    updated.toc_url = None;
+
     match state
         .book_service
         .get_book_info(&user_ns, &new_source, &new_book_url)
@@ -2144,27 +2408,63 @@ pub async fn set_book_source(
         }
     }
 
-    let saved = state.book_service.save_book(&user_ns, updated).await?;
+    // 两个书源规则可能指向同一站点、同一本书、同一章节地址，此时 bookUrl 和
+    // 章节地址都完全相同，正文缓存键（bookUrl + chapterUrl）不能区分来源。
+    // 同 URL 换规则紧贴 save_book 执行「先隔离改名 → 落库成功再删除 → 失败无损回滚」，
+    // 避免 get_book_info 慢网络期间目录处于隔离态，也避免半路失败丢旧缓存。
+    let mut quarantined_same_url_cache: Option<PathBuf> = None;
+    if should_reset_chapter_cache_for_source_switch(
+        &old_book_url,
+        &new_book_url,
+        &old_origin,
+        &new_source.book_source_url,
+    ) {
+        quarantined_same_url_cache = state
+            .book_service
+            .quarantine_book_cache(&user_ns, &old_book_url)
+            .await?;
+    }
+
+    let saved = match state.book_service.save_book(&user_ns, updated).await {
+        Ok(saved) => saved,
+        Err(err) => {
+            if let Some(ref quarantine_path) = quarantined_same_url_cache {
+                let _ = state
+                    .book_service
+                    .restore_quarantined_book_cache(&user_ns, &old_book_url, quarantine_path)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(ref quarantine_path) = quarantined_same_url_cache {
+        let _ = state
+            .book_service
+            .remove_quarantined_book_cache(quarantine_path)
+            .await;
+    }
+
     // 换源**不迁移、不重映射旧源的正文缓存**（issue #61）。
-    //
-    // 正文缓存是按「bookUrl + 章节地址」落盘的，旧源的章节地址只属于旧源；
-    // 早先这里会把旧缓存目录搬到新 bookUrl 下，再按标题把文件改名到新源的
-    // 章节地址，本意是「已下载的章节换源后还能接着读」。实际效果却是：新源
-    // 目录下的每一次缓存命中读到的都是**旧源**的正文 —— 换源后正文毫无变化，
-    // 用户必须逐章点「刷新」才会重新抓取；旧源本身返回的是登录提示/防盗页时，
-    // 那段错误文本还会跟着标题一路搬到新源，切多少个源看到的都是同一页。
-    //
-    // 缓存退役后留在旧 bookUrl 的目录里：如果用户切回旧源，章节地址重新对上，
-    // 仍可继续离线阅读；没有人认领时由 `clean_orphan_chapter_caches` 回收。
-    // 例外：bookUrl 相同、仅 origin 变化时，旧目录就是新目录，已在上文提前清空。
+    // 跨 URL 换源默认保留旧目录供切回复用（24h 闲置后由孤儿回收清理）；
+    // 仅当用户显式勾选 `cleanOldCache: true` 时在切换成功后立即清理旧源目录。
     if old_book_url != saved.book_url {
-        // 只移除旧书架记录，旧缓存目录原样保留（见上）。
         if let Err(err) = state
             .book_service
             .remove_book_record(&user_ns, &old_book_url)
             .await
         {
             tracing::warn!("换源后移除旧书架记录失败: {err}");
+        }
+        if clean_old_cache {
+            let _ = state
+                .book_service
+                .delete_book_cache(&user_ns, &old_book_url)
+                .await;
+            let _ = state
+                .book_service
+                .delete_book_sources_cache(&user_ns, &old_book_url)
+                .await;
         }
     }
     // 换源后为「新书 URL」预置一份可读书源缓存, 包含换源前已知的全部候选。
@@ -2870,20 +3170,37 @@ pub async fn cache_book_sse(
     let cache_count = req.count.unwrap_or(0); // 0 means all
 
     // 登记放在抓目录之前：目录请求可能耗时很久，用户此时点中断必须能命中。
-    let cancel_guard = CacheCancellationGuard::register(&book_url);
-    let cancel_flag = cancel_guard.flag.clone();
+    // 若该书正在换源或已有活动缓存任务，此处直接拒单防叠开竞态。
+    let cancel_guard = CacheCancellationGuard::register(&book_url)?;
+    let cancel_flag = cancel_guard.flag();
+    let commit_lock = cancel_guard.commit_lock();
+    let task_id = cancel_guard.task_id();
+    let task_snapshot = cancel_guard.snapshot();
     let cancelled = {
         let flag = cancel_flag.clone();
-        move || flag.load(Ordering::Relaxed)
+        move || flag.load(Ordering::Acquire)
     };
 
-    let mut chapters = state
-        .book_service
-        .get_chapter_list(&user_ns, &source, &root_toc_url)
-        .await?;
+    let mut chapters = {
+        let fetch_toc = state
+            .book_service
+            .get_chapter_list(&user_ns, &source, &root_toc_url);
+        tokio::pin!(fetch_toc);
+        loop {
+            tokio::select! {
+                res = &mut fetch_toc => break res?,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if cancelled() {
+                        emit_cache_end(&on_event, &task_id, 0, 0, 0, 0, 0, 0, 0, true, "cancelled", None, &[]);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    };
 
     if cancelled() {
-        emit_cache_end(&on_event, 0, 0, 0, 0, true, &[]);
+        emit_cache_end(&on_event, &task_id, 0, 0, 0, 0, 0, 0, 0, true, "cancelled", None, &[]);
         return Ok(());
     }
 
@@ -2977,7 +3294,7 @@ pub async fn cache_book_sse(
     let user_ns_clone = user_ns;
 
     tokio::spawn(async move {
-        // 守卫随任务结束一起注销登记；被同书新任务覆盖时它不会误删新登记。
+        // 守卫随任务结束（且最终清单落盘后）一起注销并唤醒终态提交屏障。
         let _cancel_guard = cancel_guard;
         // 目录里可能有重复的章节地址（同一章被列多次）：去重后再算总数，
         // 否则同一章被缓存两次会被计两次，进度会出现 X > Y 或比例虚高。
@@ -2985,43 +3302,65 @@ pub async fn cache_book_sse(
         let total = chapters.len();
         let all_urls: Vec<String> = chapters.iter().map(|ch| ch.url.clone()).collect();
         async {
-            // 批量取回「已缓存章节」地址集合：原先逐章 is_chapter_cached().await，
-            // 几千章就要几千次顺序 await，这段时间界面停在 0/… 看起来像卡死。
-            // 同一份集合随后用于过滤待缓存章节，省掉第二次逐章查询。
-            // selected 覆盖时已缓存章节也要重新抓取，不能按缓存集合过滤。
-            let cached_urls: std::collections::HashSet<String> = if refresh || selected_overwrite {
+            // 先查磁盘真实已缓存集合：既用于跳过已缓存章节，也用于在覆盖模式下准确区分
+            // 「覆写旧章（覆盖数不变）」与「首次新增缓存（覆盖数 +1）」。
+            let disk_cached_urls: std::collections::HashSet<String> = state_clone
+                .book_service
+                .cached_chapter_urls(&user_ns_clone, &book_url_clone, &all_urls)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let skip_cached_urls: std::collections::HashSet<String> = if refresh || selected_overwrite {
                 std::collections::HashSet::new()
             } else {
-                state_clone
-                    .book_service
-                    .cached_chapter_urls(&user_ns_clone, &book_url_clone, &all_urls)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
+                disk_cached_urls.clone()
             };
             if cancelled() {
-                emit_cache_end(&on_event, total, 0, 0, 0, true, &[]);
+                emit_cache_end(
+                    &on_event,
+                    &task_id,
+                    total,
+                    disk_cached_urls.len(),
+                    disk_cached_urls.len(),
+                    0,
+                    0,
+                    0,
+                    total.saturating_sub(skip_cached_urls.len()),
+                    true,
+                    "cancelled",
+                    None,
+                    &[],
+                );
                 return;
             }
-            let mut cached_count = cached_urls.len();
-            let mut success = 0usize;
-            let mut failed = 0usize;
-            let mut aborted = false;
-            let _ = on_event.send(serde_json::json!({
-                "event": "data",
-                "totalChapters": total,
-                "cachedCount": cached_count,
-                "successCount": success,
-                "failedCount": failed
-            }));
-
+            let initial_cached = disk_cached_urls.len();
+            let mut cached_count = initial_cached;
             let tasks_pending: Vec<String> = all_urls
                 .into_iter()
-                .filter(|url| !cached_urls.contains(url))
+                .filter(|url| !skip_cached_urls.contains(url))
                 .collect();
+            let dispatch_total = tasks_pending.len();
 
-            // 边派发边收集：并发窗口保持填满，每完成一章立刻上报进度。
+            if let Ok(mut snap) = task_snapshot.lock() {
+                snap.total = dispatch_total;
+                snap.cached = cached_count;
+                snap.initial_cached = initial_cached;
+            }
+
+            let _ = on_event.send(serde_json::json!({
+                "event": "data",
+                "taskId": task_id,
+                "totalChapters": dispatch_total,
+                "cachedCount": cached_count,
+                "initialCachedCount": initial_cached,
+                "successCount": 0,
+                "newlyCachedCount": 0,
+                "failedCount": 0,
+                "processedCount": 0
+            }));
+
+            // 边派发边收集：并发窗口保持填满，内置错误分类、智能熔断与取消透传。
             let svc = state_clone.book_service.clone();
             let src = source_clone.clone();
             let b_url = book_url_clone.clone();
@@ -3029,100 +3368,140 @@ pub async fn cache_book_sse(
                 .iter()
                 .map(|chapter| (chapter.url.clone(), chapter.clone()))
                 .collect();
-            let meta = Arc::new(chapter_meta);
-            // 清单是读改写文件：并发章节逐条落账会互相覆盖，失败列表会丢。
-            // 先收集本次结果，任务结束后串行写入。
-            let failures = Arc::new(Mutex::new(Vec::<(BookChapter, String)>::new()));
-            let failures_task = failures.clone();
-            let successes = Arc::new(Mutex::new(Vec::<String>::new()));
-            let successes_task = successes.clone();
-            let (run_success, run_failed, run_aborted) = run_cache_tasks(
+            let cancel_for_workers = cancel_flag.clone();
+            let commit_lock_for_workers = commit_lock.clone();
+            let mut success_urls = Vec::<String>::new();
+            let mut failed_entries = Vec::<(BookChapter, String)>::new();
+            let mut newly_cached = 0usize;
+
+            let summary = run_cache_tasks_with_breaker(
                 tasks_pending,
                 concurrent,
-                &cancelled,
+                cancel_flag.clone(),
+                CacheCircuitBreaker::default(),
                 move |url| {
                     let svc = svc.clone();
                     let src = src.clone();
                     let b_url = b_url.clone();
-                    let meta = meta.clone();
-                    let failures = failures_task.clone();
-                    let successes = successes_task.clone();
+                    let worker_cancel = cancel_for_workers.clone();
+                    let worker_commit_lock = commit_lock_for_workers.clone();
                     async move {
                         let result = if selected_overwrite {
                             // 覆盖时跳过旧缓存读取。抓取成功直接覆盖，失败则保留旧正文。
-                            svc.cache_chapter_overwrite(&user_ns_clone, &b_url, &src, &url)
-                                .await
+                            svc.cache_chapter_overwrite_cancellable(
+                                &user_ns_clone,
+                                &b_url,
+                                &src,
+                                &url,
+                                Some(&worker_cancel),
+                                Some(&worker_commit_lock),
+                            )
+                            .await
                         } else {
-                            svc.cache_chapter(&user_ns_clone, &b_url, &src, &url, refresh)
-                                .await
+                            svc.cache_chapter_cancellable(
+                                &user_ns_clone,
+                                &b_url,
+                                &src,
+                                &url,
+                                refresh,
+                                Some(&worker_cancel),
+                                Some(&worker_commit_lock),
+                            )
+                            .await
                         };
-                        match &result {
-                            Ok(()) => {
-                                if let Ok(mut list) = successes.lock() {
-                                    list.push(url.clone());
-                                }
+                        (url, result)
+                    }
+                },
+                |url, result, progress| {
+                    match result {
+                        Ok(()) => {
+                            success_urls.push(url.to_string());
+                            if !disk_cached_urls.contains(url) {
+                                newly_cached += 1;
                             }
-                            Err(err) => {
-                                if let Some(chapter) = meta.get(&url) {
-                                    if let Ok(mut list) = failures.lock() {
-                                        list.push((chapter.clone(), err.to_string()));
-                                    }
+                        }
+                        Err(err) => {
+                            if classify_cache_error(err) != CacheFailureKind::Cancelled {
+                                if let Some(chapter) = chapter_meta.get(url) {
+                                    failed_entries.push((chapter.clone(), err.to_string()));
                                 }
                             }
                         }
-                        result
                     }
-                },
-                |success, failed| {
-                    // success/failed 为该调度器内的累计值，映射到全局计数
+                    let current_cached = initial_cached + newly_cached;
+                    if let Ok(mut snap) = task_snapshot.lock() {
+                        snap.cached = current_cached;
+                        snap.success = progress.success;
+                        snap.newly_cached = newly_cached;
+                        snap.failed = progress.failed;
+                        snap.processed = progress.success + progress.failed;
+                    }
                     let _ = on_event.send(serde_json::json!({
                         "event": "data",
-                        "totalChapters": total,
-                        "cachedCount": cached_count + success,
-                        "successCount": success,
-                        "failedCount": failed
+                        "taskId": task_id,
+                        "totalChapters": dispatch_total,
+                        "cachedCount": current_cached,
+                        "initialCachedCount": initial_cached,
+                        "successCount": progress.success,
+                        "newlyCachedCount": newly_cached,
+                        "failedCount": progress.failed,
+                        "processedCount": progress.success + progress.failed
                     }));
                 },
             )
             .await;
-            success += run_success;
-            failed += run_failed;
-            cached_count += run_success;
-            aborted = aborted || run_aborted;
 
-            let success_urls = successes
-                .lock()
-                .map(|list| list.clone())
-                .unwrap_or_default();
-            state_clone
-                .book_service
-                .clear_chapter_cache_failures(&user_ns_clone, &book_url_clone, &success_urls)
-                .await;
-            let failed_entries = failures
-                .lock()
-                .map(|list| list.clone())
-                .unwrap_or_default();
-            state_clone
-                .book_service
-                .record_chapter_cache_failures(
-                    &user_ns_clone,
-                    &book_url_clone,
-                    &failed_entries,
-                    selected_overwrite,
-                )
-                .await;
+            cached_count = initial_cached + newly_cached;
+
+            // Finalizing：在书级提交锁内独占落盘最终清单，确保不会与已撤权 worker 或清理竞态。
+            {
+                let _commit_guard = commit_lock.lock().await;
+                state_clone
+                    .book_service
+                    .clear_chapter_cache_failures(&user_ns_clone, &book_url_clone, &success_urls)
+                    .await;
+                state_clone
+                    .book_service
+                    .record_chapter_cache_failures(
+                        &user_ns_clone,
+                        &book_url_clone,
+                        &failed_entries,
+                        selected_overwrite,
+                    )
+                    .await;
+            }
+
             let failed_urls: Vec<String> = failed_entries
                 .iter()
                 .map(|(chapter, _)| chapter.url.clone())
                 .collect();
+            let stop_reason_str = summary.stop_reason.as_str();
+            let aborted = summary.stop_reason != CacheStopReason::Completed;
+
+            if let Ok(mut snap) = task_snapshot.lock() {
+                snap.status = stop_reason_str.to_string();
+                snap.cached = cached_count;
+                snap.success = summary.success;
+                snap.newly_cached = newly_cached;
+                snap.failed = summary.failed;
+                snap.processed = summary.success + summary.failed;
+                snap.stop_reason = Some(stop_reason_str.to_string());
+                snap.circuit_reason = summary.circuit_reason.clone();
+            }
 
             emit_cache_end(
                 &on_event,
-                total,
+                &task_id,
+                dispatch_total,
                 cached_count,
-                success,
-                failed,
-                aborted || cancelled(),
+                initial_cached,
+                summary.success,
+                newly_cached,
+                summary.failed,
+                summary.unattempted,
+                aborted,
+                stop_reason_str,
+                summary.circuit_reason.as_deref(),
                 &failed_urls,
             );
         }
@@ -3145,11 +3524,274 @@ fn dedup_chapters(chapters: Vec<BookChapter>) -> Vec<BookChapter> {
         .collect()
 }
 
-/// 并发缓存章节的调度器：**边派发边收集**，每完成一章回调一次累计进度。
-///
-/// 抽成独立函数是为了能被测试覆盖：「先派发完全部、再统一收集」的写法会让整个
-/// 缓存过程没有任何进度输出 —— 派发循环被并发窗口卡住时，已完成的任务没人收集，
-/// 用户看到的是进度条长时间不动、最后一步跳满。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CacheFailureKind {
+    Cancelled,
+    RateLimited { retry_after: Option<String> },
+    AuthRequired,
+    LocalIo,
+    ChapterNotFound,
+    TransientOrParse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheStopReason {
+    Completed,
+    Cancelled,
+    CircuitOpen,
+    LocalError,
+}
+
+impl CacheStopReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            CacheStopReason::Completed => "completed",
+            CacheStopReason::Cancelled => "cancelled",
+            CacheStopReason::CircuitOpen => "circuit_open",
+            CacheStopReason::LocalError => "local_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CacheProgress {
+    success: usize,
+    failed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CacheRunSummary {
+    success: usize,
+    failed: usize,
+    unattempted: usize,
+    stop_reason: CacheStopReason,
+    circuit_reason: Option<String>,
+}
+
+/// 错误分类：区分取消、本地 IO 错、全源限流/鉴权错、孤立 404 与常规解析/网络超时错。
+fn classify_cache_error(err: &AppError) -> CacheFailureKind {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains(CANCELLED_ERR) {
+        return CacheFailureKind::Cancelled;
+    }
+    if msg.contains("写入本地缓存失败")
+        || lower.contains("no space left")
+        || lower.contains("permission denied")
+        || lower.contains("read-only file system")
+    {
+        return CacheFailureKind::LocalIo;
+    }
+    if lower.contains("http 429")
+        || lower.contains("too many requests")
+        || msg.contains("限流")
+        || msg.contains("请求过于频繁")
+    {
+        let retry_after = msg
+            .split("Retry-After:")
+            .nth(1)
+            .map(|part| part.trim().trim_end_matches(')').trim().to_string())
+            .filter(|v| !v.is_empty());
+        return CacheFailureKind::RateLimited { retry_after };
+    }
+    if lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("unauthorized")
+        || msg.contains("请先登录")
+        || msg.contains("登录已失效")
+    {
+        return CacheFailureKind::AuthRequired;
+    }
+    if lower.contains("http 404") || lower.contains("http 410") {
+        return CacheFailureKind::ChapterNotFound;
+    }
+    CacheFailureKind::TransientOrParse
+}
+
+/// 智能熔断器（Plan Ω 默认档）：
+/// - 429 限流 / 401·403 访问受限 / 本地磁盘错：立即熔断；
+/// - 单章 404/410：只记本章失败，不累计连续失败，避免单章缺页误杀全书；
+/// - 解析为空/超时/5xx 等难定性错误：按章节完成序连续 5 章或最近 10 章失败 >= 8 章熔断。
+#[derive(Debug, Clone)]
+struct CacheCircuitBreaker {
+    consecutive_threshold: usize,
+    window_size: usize,
+    window_failure_threshold: usize,
+    consecutive_failures: usize,
+    window: VecDeque<bool>,
+}
+
+impl Default for CacheCircuitBreaker {
+    fn default() -> Self {
+        Self::new(5, 10, 8)
+    }
+}
+
+impl CacheCircuitBreaker {
+    fn new(
+        consecutive_threshold: usize,
+        window_size: usize,
+        window_failure_threshold: usize,
+    ) -> Self {
+        Self {
+            consecutive_threshold: consecutive_threshold.max(1),
+            window_size: window_size.max(1),
+            window_failure_threshold: window_failure_threshold.max(1),
+            consecutive_failures: 0,
+            window: VecDeque::with_capacity(window_size.max(1)),
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        if self.window.len() >= self.window_size {
+            self.window.pop_front();
+        }
+        self.window.push_back(true);
+    }
+
+    fn record_failure(&mut self, kind: &CacheFailureKind) -> Option<(CacheStopReason, String)> {
+        match kind {
+            CacheFailureKind::Cancelled => None,
+            CacheFailureKind::LocalIo => Some((
+                CacheStopReason::LocalError,
+                "本地磁盘写入失败，已自动停止，请检查磁盘空间或文件权限".to_string(),
+            )),
+            CacheFailureKind::RateLimited { retry_after } => {
+                let suffix = retry_after
+                    .as_deref()
+                    .map(|val| format!("（建议等待 {val}）"))
+                    .unwrap_or_default();
+                Some((
+                    CacheStopReason::CircuitOpen,
+                    format!("检测到书源限流 (HTTP 429){suffix}，已自动停止"),
+                ))
+            }
+            CacheFailureKind::AuthRequired => Some((
+                CacheStopReason::CircuitOpen,
+                "检测到书源访问受限或需登录 (HTTP 401/403)，已自动停止".to_string(),
+            )),
+            CacheFailureKind::ChapterNotFound => None,
+            CacheFailureKind::TransientOrParse => {
+                self.consecutive_failures += 1;
+                if self.window.len() >= self.window_size {
+                    self.window.pop_front();
+                }
+                self.window.push_back(false);
+                if self.consecutive_failures >= self.consecutive_threshold {
+                    return Some((
+                        CacheStopReason::CircuitOpen,
+                        format!(
+                            "检测到连续 {} 章缓存失败（疑似书源失效或风控），已自动停止",
+                            self.consecutive_failures
+                        ),
+                    ));
+                }
+                if self.window.len() >= self.window_size {
+                    let window_failures = self.window.iter().filter(|&&ok| !ok).count();
+                    if window_failures >= self.window_failure_threshold {
+                        return Some((
+                            CacheStopReason::CircuitOpen,
+                            format!(
+                                "最近 {} 章中失败 {} 章（疑似书源异常），已自动停止",
+                                self.window.len(),
+                                window_failures
+                            ),
+                        ));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// 带智能熔断、错误分类与真实取消透传的并发缓存调度器。
+async fn run_cache_tasks_with_breaker<F, Fut>(
+    urls: Vec<String>,
+    concurrent: usize,
+    cancel_flag: Arc<AtomicBool>,
+    mut breaker: CacheCircuitBreaker,
+    load: F,
+    mut on_chapter_done: impl FnMut(&str, &Result<(), AppError>, CacheProgress),
+) -> CacheRunSummary
+where
+    F: Fn(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = (String, Result<(), AppError>)> + Send + 'static,
+{
+    let concurrent = concurrent.max(1);
+    let mut tasks: FuturesUnordered<tokio::task::JoinHandle<(String, Result<(), AppError>)>> =
+        FuturesUnordered::new();
+    let mut pending = urls.into_iter();
+    let mut success = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled_inflight = 0usize;
+    let mut stop_reason = CacheStopReason::Completed;
+    let mut circuit_reason: Option<String> = None;
+
+    loop {
+        if stop_reason == CacheStopReason::Completed && cancel_flag.load(Ordering::Acquire) {
+            stop_reason = CacheStopReason::Cancelled;
+        }
+        // 补满并发窗口；一旦取消或熔断即关闭派发门，绝不再派发新章。
+        while stop_reason == CacheStopReason::Completed && tasks.len() < concurrent {
+            match pending.next() {
+                Some(url) => tasks.push(tokio::spawn(load(url))),
+                None => break,
+            }
+        }
+
+        let Some(task) = tasks.next().await else { break };
+        match task {
+            Ok((url, res)) => {
+                match &res {
+                    Ok(()) => {
+                        success += 1;
+                        breaker.record_success();
+                    }
+                    Err(err) => {
+                        let kind = classify_cache_error(err);
+                        if kind == CacheFailureKind::Cancelled {
+                            cancelled_inflight += 1;
+                            if stop_reason == CacheStopReason::Completed {
+                                stop_reason = CacheStopReason::Cancelled;
+                            }
+                            continue;
+                        }
+                        failed += 1;
+                        if stop_reason == CacheStopReason::Completed {
+                            if let Some((reason, msg)) = breaker.record_failure(&kind) {
+                                stop_reason = reason;
+                                circuit_reason = Some(msg);
+                                // 熔断立即广播取消，让在途请求毫秒级中断退出。
+                                cancel_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+                on_chapter_done(&url, &res, CacheProgress { success, failed });
+            }
+            Err(_join_err) => {
+                failed += 1;
+            }
+        }
+    }
+
+    if stop_reason == CacheStopReason::Completed && cancel_flag.load(Ordering::Acquire) {
+        stop_reason = CacheStopReason::Cancelled;
+    }
+
+    CacheRunSummary {
+        success,
+        failed,
+        unattempted: pending.len() + cancelled_inflight,
+        stop_reason,
+        circuit_reason,
+    }
+}
+
+/// 并发缓存章节的调度器（保留给既有单测的兼容薄包装）。
+#[cfg(test)]
 async fn run_cache_tasks<F, Fut>(
     urls: Vec<String>,
     concurrent: usize,
@@ -3170,12 +3812,9 @@ where
     let mut aborted = false;
 
     loop {
-        // 取消检测放在最前面：即使 `pending` 已空（章节都派发完了），只要还有在途
-        // 请求也要把 aborted 反映出来，否则返回值无法独立表达"是否被取消"。
         if !aborted && cancelled() {
             aborted = true;
         }
-        // 补满并发窗口。取消后不再补派，已在途的请求等它自然结束（受 HTTP 超时约束）。
         while !aborted && tasks.len() < concurrent {
             match pending.next() {
                 Some(url) => tasks.push(tokio::spawn(load(url))),
@@ -3194,23 +3833,36 @@ where
     (success, failed, aborted)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_cache_end(
     on_event: &tauri::ipc::Channel<serde_json::Value>,
+    task_id: &str,
     total: usize,
     cached_count: usize,
+    initial_cached_count: usize,
     success: usize,
+    newly_cached_count: usize,
     failed: usize,
+    unattempted_count: usize,
     aborted: bool,
+    stop_reason: &str,
+    circuit_reason: Option<&str>,
     failed_urls: &[String],
 ) {
     let _ = on_event.send(serde_json::json!({
         "event": "end",
+        "taskId": task_id,
         "totalChapters": total,
         "cachedCount": cached_count,
+        "initialCachedCount": initial_cached_count,
         "successCount": success,
+        "newlyCachedCount": newly_cached_count,
         "failedCount": failed,
+        "unattemptedCount": unattempted_count,
         "failedUrls": failed_urls,
-        "aborted": aborted
+        "aborted": aborted,
+        "stopReason": stop_reason,
+        "circuitReason": circuit_reason
     }));
 }
 
@@ -3218,12 +3870,23 @@ fn emit_cache_end(
 pub async fn cancel_cache_book(
     req: CancelCacheBookRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
-    let cancelled = CACHE_BOOK_CANCELLATIONS
+    let cancelled = CACHE_BOOK_TASKS
         .lock()
         .ok()
         .and_then(|tasks| tasks.get(&req.book_url).cloned())
-        .map(|flag| {
-            flag.store(true, Ordering::Relaxed);
+        .map(|entry| {
+            if let Some(ref requested_id) = req.task_id {
+                if !requested_id.is_empty() && entry.task_id != *requested_id {
+                    return false;
+                }
+            }
+            if entry.finished.load(Ordering::Acquire) {
+                return false;
+            }
+            entry.flag.store(true, Ordering::SeqCst);
+            if let Ok(mut snap) = entry.snapshot.lock() {
+                snap.status = "stopping".to_string();
+            }
             true
         })
         .unwrap_or(false);
@@ -4759,6 +5422,18 @@ mod tests {
         is_volume_placeholder_url,
         acquire_per_source_semaphore,
         PER_SOURCE_SEARCH_MAX_CONCURRENCY,
+        classify_cache_error,
+        run_cache_tasks_with_breaker,
+        cancel_and_wait_cache_task,
+        cancel_cache_book,
+        is_book_cache_busy,
+        CacheCancellationGuard,
+        CacheCircuitBreaker,
+        CacheFailureKind,
+        CacheStopReason,
+        CacheSwitchLockGuard,
+        CancelCacheBookRequest,
+        CANCELLED_ERR,
     };
     use crate::error::error::AppError;
     use crate::model::book_chapter::BookChapter;
@@ -5828,5 +6503,213 @@ mod tests {
             let _ = h.await;
         }
         assert_eq!(sem_abort.available_permits(), PER_SOURCE_SEARCH_MAX_CONCURRENCY);
+    }
+
+    /// 探针 P2：429 限流 / 401·403 鉴权 / 本地磁盘 IO 错立即熔断，孤立 404 不拖停全书。
+    #[tokio::test]
+    async fn cache_breaker_trips_immediately_on_429_and_local_io_but_isolates_single_404() {
+        // 1) 单章 404 后剩余章节照常成功
+        let urls_404: Vec<String> = (0..8).map(|i| format!("ch404-{i}")).collect();
+        let cancel_404 = Arc::new(AtomicBool::new(false));
+        let summary_404 = run_cache_tasks_with_breaker(
+            urls_404,
+            2,
+            cancel_404,
+            CacheCircuitBreaker::default(),
+            |url| async move {
+                if url == "ch404-0" {
+                    (url, Err(AppError::BadRequest("HTTP 404".to_string())))
+                } else {
+                    (url, Ok(()))
+                }
+            },
+            |_, _, _| {},
+        )
+        .await;
+        assert_eq!(summary_404.stop_reason, CacheStopReason::Completed);
+        assert_eq!(summary_404.failed, 1);
+        assert_eq!(summary_404.success, 7);
+        assert_eq!(summary_404.unattempted, 0);
+
+        // 2) HTTP 429 立即熔断并停止派发后续章节
+        let urls_429: Vec<String> = (0..30).map(|i| format!("ch429-{i}")).collect();
+        let cancel_429 = Arc::new(AtomicBool::new(false));
+        let dispatched_429 = Arc::new(AtomicUsize::new(0));
+        let dispatched_clone = dispatched_429.clone();
+        let summary_429 = run_cache_tasks_with_breaker(
+            urls_429,
+            1,
+            cancel_429,
+            CacheCircuitBreaker::default(),
+            move |url| {
+                dispatched_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        url,
+                        Err(AppError::BadRequest(
+                            "HTTP 429 (Retry-After: 30)".to_string(),
+                        )),
+                    )
+                }
+            },
+            |_, _, _| {},
+        )
+        .await;
+        assert_eq!(summary_429.stop_reason, CacheStopReason::CircuitOpen);
+        assert_eq!(dispatched_429.load(Ordering::SeqCst), 1);
+        assert_eq!(summary_429.failed, 1);
+        assert_eq!(summary_429.unattempted, 29);
+        assert!(summary_429
+            .circuit_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("429"));
+
+        // 3) 本地写入错误分类为 LocalIo -> LocalError（不建议用户换源）
+        assert_eq!(
+            classify_cache_error(&AppError::Internal(anyhow::anyhow!(
+                "写入本地缓存失败: No space left on device"
+            ))),
+            CacheFailureKind::LocalIo
+        );
+        let urls_io: Vec<String> = (0..10).map(|i| format!("chio-{i}")).collect();
+        let summary_io = run_cache_tasks_with_breaker(
+            urls_io,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            CacheCircuitBreaker::default(),
+            |url| async move {
+                (
+                    url,
+                    Err(AppError::Internal(anyhow::anyhow!(
+                        "写入本地缓存失败: disk full"
+                    ))),
+                )
+            },
+            |_, _, _| {},
+        )
+        .await;
+        assert_eq!(summary_io.stop_reason, CacheStopReason::LocalError);
+        assert_eq!(summary_io.unattempted, 9);
+    }
+
+    /// 探针 P2（续）：连续 5 章解析/超时失败触发熔断；取消导致的在途中断不计入失败。
+    #[tokio::test]
+    async fn cache_breaker_trips_on_five_consecutive_failures_and_excludes_cancelled() {
+        let urls: Vec<String> = (0..40).map(|i| format!("ch-{i}")).collect();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let recorded_failures = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_clone = recorded_failures.clone();
+
+        let summary = run_cache_tasks_with_breaker(
+            urls,
+            1,
+            cancel_flag,
+            CacheCircuitBreaker::default(),
+            |url| async move {
+                (
+                    url,
+                    Err(AppError::Internal(anyhow::anyhow!(
+                        "正文解析为空, 未写入缓存"
+                    ))),
+                )
+            },
+            move |url, res, _| {
+                if res.is_err() {
+                    rec_clone.lock().unwrap().push(url.to_string());
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(summary.stop_reason, CacheStopReason::CircuitOpen);
+        assert_eq!(summary.failed, 5);
+        assert_eq!(summary.unattempted, 35);
+        assert_eq!(recorded_failures.lock().unwrap().len(), 5);
+
+        // 被取消的在途 worker 返回 CANCELLED_ERR，不计入 failed，计入 unattempted
+        let cancel_flag_2 = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel_flag_2.clone();
+        let summary_cancelled = run_cache_tasks_with_breaker(
+            vec!["c1".into(), "c2".into(), "c3".into()],
+            1,
+            cancel_flag_2,
+            CacheCircuitBreaker::default(),
+            move |url| {
+                let flag = cancel_worker.clone();
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    (url, Err(AppError::Internal(anyhow::anyhow!(CANCELLED_ERR))))
+                }
+            },
+            |_, _, _| {},
+        )
+        .await;
+        assert_eq!(summary_cancelled.stop_reason, CacheStopReason::Cancelled);
+        assert_eq!(summary_cancelled.failed, 0);
+        assert_eq!(summary_cancelled.unattempted, 3);
+    }
+
+    /// 探针 P1 & P4：换源占位锁阻止新任务插队；取消屏障必须等到旧任务 Drop 释放；
+    /// 按 taskId 取消不会误杀同 URL 的新任务。
+    #[tokio::test]
+    async fn cache_barrier_waits_for_terminal_and_task_id_prevents_stale_cancel() {
+        let book_url = format!(
+            "https://unit-test-barrier.example.test/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let guard = CacheCancellationGuard::register(&book_url).unwrap();
+        let first_task_id = guard.task_id();
+        let flag = guard.flag();
+        assert!(is_book_cache_busy(&book_url));
+
+        // 同一本书活动态不允许叠开第二个任务
+        assert!(CacheCancellationGuard::register(&book_url).is_err());
+
+        // 用错误的 taskId 取消不能误伤当前任务
+        let wrong_cancel = cancel_cache_book(CancelCacheBookRequest {
+            book_url: book_url.clone(),
+            task_id: Some("stale-task-id".to_string()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(wrong_cancel.data["cancelled"], serde_json::json!(false));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 模拟旧任务在收到取消后做收尾落盘再 Drop 释放屏障
+        let finished_marker = Arc::new(AtomicBool::new(false));
+        let finished_clone = finished_marker.clone();
+        let worker = tokio::spawn(async move {
+            let _g = guard;
+            while !_g.flag().load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            finished_clone.store(true, Ordering::SeqCst);
+        });
+
+        let waited = cancel_and_wait_cache_task(&book_url, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(waited);
+        assert!(
+            finished_marker.load(Ordering::SeqCst),
+            "cancel_and_wait_cache_task 必须等到旧任务完成收尾并 Drop 守卫后才返回"
+        );
+        assert!(!is_book_cache_busy(&book_url));
+        let _ = worker.await;
+
+        // 换源占位期间阻止并发启动新缓存任务
+        {
+            let _switch = CacheSwitchLockGuard::acquire(&[book_url.as_str()]).unwrap();
+            assert!(is_book_cache_busy(&book_url));
+            assert!(CacheCancellationGuard::register(&book_url).is_err());
+        }
+        assert!(!is_book_cache_busy(&book_url));
+
+        // 确认旧 taskId 已不再阻塞新任务登记
+        let guard2 = CacheCancellationGuard::register(&book_url).unwrap();
+        assert_ne!(guard2.task_id(), first_task_id);
+        drop(guard2);
     }
 }

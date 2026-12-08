@@ -31,6 +31,7 @@ impl FileCache {
 
     /// Put cached content for a specific book.
     ///
+    /// 先写唯一临时文件再原子改名替换目标文件：中断或并发写入时不会留下半截正文。
     /// 同时写入字数 sidecar(`<md5>.count`), 让目录不必为算字数去解析整篇正文。
     /// sidecar 写失败不影响正文可用 —— 读取侧会对缺失的 sidecar 回退现算。
     pub async fn put(
@@ -44,10 +45,27 @@ impl FileCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        fs::write(&path, value).await?;
-        let count =
-            crate::util::text::visible_char_count(value).to_string();
-        if let Err(err) = fs::write(self.count_path(user_ns, book_key, chapter_key), count).await {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_path = path.with_extension(format!("txt.{nonce}.tmp"));
+        if let Err(err) = fs::write(&tmp_path, value).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_path, &path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
+        let count = crate::util::text::visible_char_count(value).to_string();
+        let count_path = self.count_path(user_ns, book_key, chapter_key);
+        let count_tmp = count_path.with_extension(format!("count.{nonce}.tmp"));
+        let count_written = match fs::write(&count_tmp, count).await {
+            Ok(()) => fs::rename(&count_tmp, &count_path).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = count_written {
+            let _ = fs::remove_file(&count_tmp).await;
+            // 覆写正文成功但 sidecar 替换失败时移除旧 .count，确保读取侧按新正文现算字数而非读到陈旧字数。
+            let _ = fs::remove_file(&count_path).await;
             tracing::warn!("写入章节字数 sidecar 失败(将从正文现算): {err}");
         }
         Ok(())
@@ -215,6 +233,50 @@ impl FileCache {
         }
     }
 
+    /// 同 URL 换规则前把旧缓存目录改名隔离；提交成功后再删，失败时可无损回滚。
+    pub async fn quarantine_book(
+        &self,
+        user_ns: &str,
+        book_key: &str,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let path = self.book_path(user_ns, book_key);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let quarantine = self.root.join(user_ns).join(format!(
+            ".quarantine_{book_key}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::rename(&path, &quarantine).await?;
+        Ok(Some(quarantine))
+    }
+
+    /// 换源提交失败时把已隔离的旧缓存目录还原回原位。
+    pub async fn restore_quarantined_book(
+        &self,
+        user_ns: &str,
+        book_key: &str,
+        quarantine_path: &Path,
+    ) -> anyhow::Result<()> {
+        if !quarantine_path.exists() {
+            return Ok(());
+        }
+        let target = self.book_path(user_ns, book_key);
+        if target.exists() {
+            let _ = fs::remove_dir_all(&target).await;
+        }
+        fs::rename(quarantine_path, &target).await?;
+        Ok(())
+    }
+
+    /// 换源提交成功后删除已隔离的旧缓存目录。
+    pub async fn remove_quarantined_book(&self, quarantine_path: &Path) -> anyhow::Result<()> {
+        if quarantine_path.exists() {
+            fs::remove_dir_all(quarantine_path).await?;
+        }
+        Ok(())
+    }
+
     /// 列出某命名空间下所有书的缓存目录及其**最近一次写入**时间。
     ///
     /// 给「孤儿章节缓存回收」用：只有不在书架上的书才可能是孤儿，而回收还要
@@ -239,6 +301,9 @@ impl FileCache {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if name.starts_with(".quarantine_") {
+                continue;
+            }
             // 取不到 mtime 就按「刚刚写过」处理：宁可这次不删，也别误删活跃缓存。
             let modified = entry
                 .metadata()
@@ -383,6 +448,44 @@ mod tests {
         let names = cache.list_chapter_files("default", "book").await.unwrap();
         assert_eq!(names.len(), 1, "sidecar 不能被当成章节: {names:?}");
         assert_eq!(names[0], md5_hex("c1"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn quarantine_can_restore_on_failure_and_ignores_quarantine_dirs_in_listing() {
+        let (cache, root) = temp_cache();
+        cache.put("default", "book", "c1", "旧正文").await.unwrap();
+
+        let quarantined = cache
+            .quarantine_book("default", "book")
+            .await
+            .unwrap()
+            .expect("已有缓存目录应返回隔离路径");
+        assert!(cache.get("default", "book", "c1").await.unwrap().is_none());
+        let listed = cache.list_book_dirs("default").await.unwrap();
+        assert!(
+            listed.is_empty(),
+            "隔离中的临时目录不应被孤儿扫描当成活跃书目: {listed:?}"
+        );
+
+        // 提交失败时可完整回滚
+        cache
+            .restore_quarantined_book("default", "book", &quarantined)
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.get("default", "book", "c1").await.unwrap().as_deref(),
+            Some("旧正文")
+        );
+
+        // 提交成功后彻底移除隔离目录
+        let quarantined2 = cache
+            .quarantine_book("default", "book")
+            .await
+            .unwrap()
+            .unwrap();
+        cache.remove_quarantined_book(&quarantined2).await.unwrap();
+        assert!(!quarantined2.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

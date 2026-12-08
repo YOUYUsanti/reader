@@ -106,6 +106,8 @@ pub fn build(state: AppState, _options: WebOptions, static_source: Option<Static
         .route("/reader3/saveBooks", post(save_books))
         .route("/reader3/saveBookProgress", post(save_book_progress))
         .route("/reader3/deleteBookCache", post(delete_book_cache))
+        .route("/reader3/clearCacheFailures", post(clear_cache_failures))
+        .route("/reader3/getActiveCacheTasks", get(get_active_cache_tasks))
         .route("/reader3/getCacheOverview", get(get_cache_overview))
         .route("/reader3/getCacheManifest", post(get_cache_manifest))
         .route("/reader3/getCachedChapterUrls", post(get_cached_chapter_urls))
@@ -237,6 +239,17 @@ async fn get_cache_manifest(
     Json(req): Json<book_cmd::CacheOverviewRequest>,
 ) -> Response {
     envelope(book_cmd::get_cache_manifest_core(&state, req).await)
+}
+
+async fn clear_cache_failures(
+    State(state): State<AppState>,
+    Json(req): Json<book_cmd::ClearCacheFailuresRequest>,
+) -> Response {
+    envelope(book_cmd::clear_cache_failures_core(&state, req).await)
+}
+
+async fn get_active_cache_tasks() -> Response {
+    envelope(book_cmd::get_active_cache_tasks_core().await)
 }
 
 async fn get_book_info(

@@ -261,6 +261,8 @@ export function setBookSource(params: {
   durChapterTitle?: string
   durChapterPos?: number
   durChapterTime?: number
+  /** 跨 URL 换源成功后是否顺手清理旧书源本地缓存与失败记录（默认 false）。 */
+  cleanOldCache?: boolean
 }) {
   return post<Book>('/setBookSource', params).then((r) => r.data)
 }

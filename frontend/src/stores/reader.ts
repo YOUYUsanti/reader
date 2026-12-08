@@ -22,6 +22,7 @@ import { applyReplaceRulesInSandbox, getReplaceRules, type SandboxReplaceRuleSte
 import type { Book, BookChapter, Bookmark, ReplaceRule } from '../types'
 import { readHistoryStorageKey } from '../utils/readHistory'
 import { isLocalBook, isLocalTxtBook } from '../utils/localBook'
+import { resolveChapterIndexByTitle } from '../utils/chapterMatch'
 import { rebuildLocalTxtTocs } from '../api/txtTocRule'
 import { PDF_PAGE_ATTR } from '../utils/pdfPages'
 import { saveRecentReadBook } from '../utils/recentBooks'
@@ -4249,39 +4250,6 @@ export const useReaderStore = defineStore('reader', () => {
       })
     preloadingContent.set(index, request)
     return request
-  }
-
-  function normalizeChapterTitle(title?: string) {
-    return (title || '')
-      .replace(/\s+/g, '')
-      .replace(/[^\p{L}\p{N}]/gu, '')
-      .toLowerCase()
-  }
-
-  function resolveChapterIndexByTitle(list: BookChapter[], targetTitle?: string, fallbackIndex = 0) {
-    if (!list.length) return 0
-    const fallback = Math.max(0, Math.min(list.length - 1, fallbackIndex))
-    const normalizedTarget = normalizeChapterTitle(targetTitle)
-    if (!normalizedTarget) {
-      return fallback
-    }
-
-    let exactIndex = -1
-    let partialIndex = -1
-    const distance = (index: number) => Math.abs(index - fallback)
-    list.forEach((chapter, index) => {
-      const title = normalizeChapterTitle(chapter.title)
-      if (title === normalizedTarget && (exactIndex < 0 || distance(index) < distance(exactIndex))) {
-        exactIndex = index
-      } else if ((title.includes(normalizedTarget) || normalizedTarget.includes(title))
-        && (partialIndex < 0 || distance(index) < distance(partialIndex))) {
-        partialIndex = index
-      }
-    })
-    if (exactIndex >= 0) return exactIndex
-    if (partialIndex >= 0) return partialIndex
-
-    return fallback
   }
 
   /* ─── Switch Source ─── */

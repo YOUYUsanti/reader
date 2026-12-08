@@ -133,6 +133,23 @@ export interface CacheBookOverview {
   cacheSizeBytes: number
 }
 
+export type CacheStopReason = 'completed' | 'cancelled' | 'circuit_open' | 'local_error'
+
+export interface CacheTaskSnapshot {
+  taskId: string
+  bookUrl: string
+  status: string
+  total: number
+  cached: number
+  initialCached: number
+  success: number
+  newlyCached: number
+  failed: number
+  processed: number
+  stopReason?: CacheStopReason | null
+  circuitReason?: string | null
+}
+
 // ─── 书源 ───
 export interface BookSource {
   bookSourceName: string

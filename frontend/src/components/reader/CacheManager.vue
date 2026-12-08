@@ -100,7 +100,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useReaderStore } from '../../stores/reader'
 import { useAppStore } from '../../stores/app'
-import { cacheBookSSE } from '../../api/cache'
+import { cacheBookSSE, cancelCacheBook } from '../../api/cache'
 import type { SseLike } from '../../api/sse'
 import { getBookshelfWithCacheInfo, deleteBookCache } from '../../api/bookshelf'
 import { isLocalBook } from '../../utils/localBook'
@@ -116,13 +116,15 @@ const currentChapterName = ref('')
 const localCachedCount = ref(0)
 const isLocalBookInServer = computed(() => isLocalBook(store.book))
 let sse: SseLike | null = null
+let activeTaskId: string | undefined
 
 onMounted(() => {
   refreshStats()
 })
 
 onUnmounted(() => {
-  stopWorking()
+  // 关闭抽屉只断开前端订阅，不误杀后台任务；显式点击「停止」才发后端取消。
+  closeSSE()
 })
 
 async function refreshStats() {
@@ -157,13 +159,26 @@ function startServerCaching(count: number) {
 
   sse.onmessage = (event) => {
     try {
-      const data = event.data as { totalChapters?: number; successCount?: number; cachedCount?: number; failedCount?: number }
-      const totalLocal = data.totalChapters || total
-      const completed = (data.cachedCount || 0) + (data.failedCount || 0)
-      if (totalLocal > 0) {
-        progress.value = Math.min(100, Math.round((Math.max(0, completed) / totalLocal) * 100))
+      const data = event.data as {
+        taskId?: string
+        totalChapters?: number
+        successCount?: number
+        newlyCachedCount?: number
+        cachedCount?: number
+        failedCount?: number
+        processedCount?: number
       }
-      currentStatus.value = `本地缓存中 (${data.cachedCount || 0} 已缓存 / ${data.successCount || 0} 新增)`
+      if (data.taskId) activeTaskId = data.taskId
+      const totalLocal = data.totalChapters || total
+      const processed = data.processedCount ?? ((data.successCount || 0) + (data.failedCount || 0))
+      if (totalLocal > 0) {
+        progress.value = Math.min(100, Math.round((Math.max(0, processed) / totalLocal) * 100))
+      }
+      const newly = data.newlyCachedCount ?? data.successCount ?? 0
+      const failed = data.failedCount ?? 0
+      currentStatus.value = failed > 0
+        ? `已处理 ${processed}/${totalLocal}（新增 ${newly} · 失败 ${failed}）`
+        : `已处理 ${processed}/${totalLocal}（新增 ${newly} 章）`
     } catch {
       currentStatus.value = '本地缓存处理中...'
     }
@@ -171,10 +186,24 @@ function startServerCaching(count: number) {
 
   sse.addEventListener('end', async (event) => {
     try {
-      const data = event.data as { cachedCount?: number; successCount?: number }
-      currentStatus.value = `本地缓存完成，累计 ${data.cachedCount || 0} 章`
-      progress.value = 100
+      const data = event.data as {
+        cachedCount?: number
+        newlyCachedCount?: number
+        failedCount?: number
+        stopReason?: string
+        circuitReason?: string | null
+      }
+      if (data.stopReason === 'circuit_open' || data.stopReason === 'local_error') {
+        currentStatus.value = data.circuitReason || '检测到异常，已自动停止缓存'
+        appStore.showToast(currentStatus.value, 'warning')
+      } else if (data.stopReason === 'cancelled') {
+        currentStatus.value = `已停止缓存（新增 ${data.newlyCachedCount ?? 0} 章）`
+      } else {
+        currentStatus.value = `本地缓存完成，累计 ${data.cachedCount || 0} 章`
+        progress.value = 100
+      }
     } finally {
+      activeTaskId = undefined
       closeSSE()
       await refreshStats()
       window.setTimeout(() => {
@@ -185,6 +214,7 @@ function startServerCaching(count: number) {
 
   sse.onerror = async () => {
     currentStatus.value = '本地缓存已中断'
+    activeTaskId = undefined
     closeSSE()
     await refreshStats()
     window.setTimeout(() => {
@@ -208,6 +238,12 @@ function closeSSE() {
 }
 
 function stopWorking() {
+  const bookUrl = store.book?.bookUrl
+  const taskId = activeTaskId
+  activeTaskId = undefined
+  if (bookUrl && working.value) {
+    void cancelCacheBook(bookUrl, taskId).catch(() => undefined)
+  }
   closeSSE()
   working.value = false
 }

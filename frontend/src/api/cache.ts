@@ -1,6 +1,6 @@
 import { openSse } from './sse'
 import { get, post } from './invoke'
-import type { CacheBookOverview, CacheManifest } from '../types'
+import type { CacheBookOverview, CacheManifest, CacheTaskSnapshot } from '../types'
 
 /**
  * SSE-based book caching. Returns an SseLike stream.
@@ -30,9 +30,25 @@ export function cacheBookSSE(params: {
   })
 }
 
-/** 中断指定书籍正在进行的整书缓存任务。 */
-export function cancelCacheBook(bookUrl: string) {
-  return post<{ cancelled: boolean }>('/cancelCacheBook', { bookUrl }).then((r) => r.data)
+/** 中断指定书籍正在进行的整书缓存任务（传 taskId 避免迟到取消误杀同 URL 新任务）。 */
+export function cancelCacheBook(bookUrl: string, taskId?: string) {
+  return post<{ cancelled: boolean }>('/cancelCacheBook', {
+    bookUrl,
+    ...(taskId ? { taskId } : {}),
+  }).then((r) => r.data)
+}
+
+/** 仅清除失败记录元数据（全部或指定章节），绝不触碰已缓存的正文文件。 */
+export function clearCacheFailures(bookUrl: string, chapterUrls?: string[]) {
+  return post<{ cleared: number }>('/clearCacheFailures', {
+    bookUrl,
+    ...(chapterUrls?.length ? { chapterUrls } : {}),
+  }).then((r) => r.data)
+}
+
+/** 读取当前所有仍在后台运行的缓存任务快照（供弹窗重开时同步进度）。 */
+export function getActiveCacheTasks() {
+  return get<CacheTaskSnapshot[]>('/getActiveCacheTasks').then((r) => r.data)
 }
 
 /** 缓存管理列表。每本书带总章数、已缓存章数与失败章节。 */
