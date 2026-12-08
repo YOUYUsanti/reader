@@ -64,8 +64,17 @@
                   :class="{ selected: selectedUrls.has(book.bookUrl) }"
                 >
                   <input type="checkbox" :checked="selectedUrls.has(book.bookUrl)" @change="toggle(book.bookUrl)" />
-                  <span class="book-name">{{ book.name }}</span>
-                  <span class="book-author">{{ book.author || '未知作者' }}</span>
+                  <span class="book-meta">
+                    <span class="book-name">{{ book.name }}</span>
+                    <span class="book-sub">
+                      <span class="book-author">{{ book.author || '未知作者' }}</span>
+                      <span
+                        v-if="bookBadge(book)"
+                        class="cache-badge"
+                        :class="`tone-${bookBadge(book)!.tone}`"
+                      >{{ bookBadge(book)!.label }}</span>
+                    </span>
+                  </span>
                 </label>
                 <div v-if="books.length === 0" class="empty-hint">书架还没有书籍</div>
                 <div v-else-if="visibleBooks.length === 0" class="empty-hint search-empty">
@@ -99,6 +108,17 @@
               </section>
 
               <section class="settings-panel wide">
+                <h3>缺失章节</h3>
+                <label class="auto-download-option" :class="{ active: autoDownloadMissing }">
+                  <input v-model="autoDownloadMissing" type="checkbox" />
+                  <span class="auto-download-text">
+                    <strong>导出前自动下载未缓存章节</strong>
+                    <span>{{ autoDownloadHint }}</span>
+                  </span>
+                </label>
+              </section>
+
+              <section class="settings-panel wide">
                 <div class="panel-head">
                   <h3>章节范围</h3>
                   <button type="button" class="link-btn" :disabled="selectedBooks.length !== 1" @click="useCurrentProgress">
@@ -122,7 +142,7 @@
           <div v-else class="progress-body">
             <div class="progress-title">
               <div>
-                <p>正在导出</p>
+                <p>{{ stageTitle }}</p>
                 <h3>{{ currentBookName || selectedBooks[0]?.name }}</h3>
               </div>
               <strong>{{ overallPercent }}%</strong>
@@ -136,7 +156,10 @@
             </div>
             <div v-if="doneItems.length" class="result-list">
               <div v-for="(item, idx) in doneItems" :key="`${item.path}-${idx}`" class="done-item">
-                <strong>{{ item.name }}</strong>
+                <div class="done-item-head">
+                  <strong>{{ item.name }}</strong>
+                  <span v-if="item.meta" class="done-item-meta">{{ item.meta }}</span>
+                </div>
                 <span>{{ item.path }}</span>
               </div>
             </div>
@@ -174,21 +197,28 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useAppStore } from '../stores/app'
+import { getCacheOverview } from '../api/cache'
 import { toError } from '../api/invoke'
 import { newSseTaskId, openSse, type SseLike } from '../api/sse'
 import { isTauriRuntime } from '../api/transport'
 import { filterShelfBooks, normalizeShelfKeyword } from '../utils/bookshelfFilter'
+import { isLocalBook } from '../utils/localBook'
 import {
   buildFromCurrentProgressRange,
   calcExportProgressPercent,
+  formatBookCacheBadge,
   formatExportCompletionMessage,
   formatExportSummary,
   normalizePickedExportFolder,
   pruneChapterRanges,
   resolveExportProgressHint,
+  resolveExportStageTitle,
   selectVisibleOrAllBooks,
+  summarizeSelectedCacheNeeds,
   toggleBookSelection,
   validateExportRanges,
+  type BookCacheBadge,
+  type BookCacheStatusSummary,
   type ExportProgressStage,
 } from '../utils/exportBooks'
 import type { Book } from '../types'
@@ -207,6 +237,10 @@ const visibleBooks = computed<Book[]>(() => (
 const selectedUrls = ref<Set<string>>(new Set())
 const chapterRanges = reactive<Record<string, string>>({})
 const format = ref<'txt' | 'epub'>('txt')
+const autoDownloadMissing = ref(true)
+const cacheOverviewMap = ref<Map<string, BookCacheStatusSummary>>(new Map())
+const cacheOverviewLoaded = ref(false)
+const cacheOverviewFailed = ref(false)
 const runtimeError = ref('')
 const pickingFolder = ref(false)
 const cancelling = ref(false)
@@ -217,12 +251,15 @@ const chapterTotal = ref(0)
 const exportBookTotal = ref(0)
 const chapterTitle = ref('')
 const progressStage = ref<ExportProgressStage>('')
+const downloadedChapterCount = ref(0)
+const missingChapterCount = ref(0)
 const failedChapterCount = ref(0)
-const doneItems = ref<{ name: string; path: string; failedChapters?: number }[]>([])
+const doneItems = ref<{ name: string; path: string; meta?: string; failedChapters?: number }[]>([])
 const failedItems = ref<{ name: string; error: string }[]>([])
 let stream: SseLike | null = null
 let activeTaskId: string | null = null
 let cancelTimer: ReturnType<typeof setTimeout> | null = null
+let cacheFetchSeq = 0
 let disposed = false
 
 const selectedBooks = computed(() => books.value.filter((book) => selectedUrls.value.has(book.bookUrl)))
@@ -232,6 +269,34 @@ const rangeError = computed(() => (
 ))
 const canExport = computed(() => selectedBooks.value.length > 0 && rangeValidation.value.valid)
 const exportSummary = computed(() => formatExportSummary(selectedBooks.value, chapterRanges))
+const selectedCacheSummary = computed(() => summarizeSelectedCacheNeeds(selectedBooks.value, cacheOverviewMap.value))
+const autoDownloadHint = computed(() => {
+  if (!autoDownloadMissing.value) {
+    return '仅导出本地已下载章节，未下载章节将被跳过'
+  }
+  if (selectedBooks.value.length === 0) {
+    return '检测到有未下载章节时，导出前自动先下载并保存到本地缓存'
+  }
+  const summary = selectedCacheSummary.value
+  if (summary.onlineBookCount === 0) {
+    return '当前均为本地书籍，无需下载'
+  }
+  if (!cacheOverviewLoaded.value) {
+    return cacheOverviewFailed.value
+      ? '导出前若检测到未下载章节，将自动先下载并保存到本地缓存'
+      : '正在读取本地缓存状态，未下载章节将在导出前自动下载'
+  }
+  if (summary.uncachedBookCount === 0) {
+    return '所选书籍已全部下载，导出时直接复用本地缓存'
+  }
+  if (summary.knownMissingChapters > 0 && summary.unknownTocBookCount > 0) {
+    return `检测到约 ${summary.knownMissingChapters} 章未下载（另含 ${summary.unknownTocBookCount} 本待同步目录），导出前将自动先下载`
+  }
+  if (summary.knownMissingChapters > 0) {
+    return `检测到约 ${summary.knownMissingChapters} 章未下载，导出前将自动先下载并保存到本地缓存`
+  }
+  return `所选 ${summary.uncachedBookCount} 本书尚未下载完整，导出前将自动先下载再导出`
+})
 const overallPercent = computed(() => calcExportProgressPercent({
   exportBookTotal: exportBookTotal.value,
   selectedBookCount: selectedBooks.value.length,
@@ -239,13 +304,49 @@ const overallPercent = computed(() => calcExportProgressPercent({
   doneChapterCount: doneCount.value,
   chapterTotal: chapterTotal.value,
 }))
+const stageTitle = computed(() => resolveExportStageTitle(progressStage.value))
 const progressHint = computed(() => resolveExportProgressHint({
   chapterTotal: chapterTotal.value,
   chapterTitle: chapterTitle.value,
   stage: progressStage.value,
+  downloadedCount: downloadedChapterCount.value,
+  missingCount: missingChapterCount.value,
   failedChapters: failedChapterCount.value,
   cancelling: cancelling.value,
 }))
+
+function bookBadge(book: Book): BookCacheBadge | null {
+  if (isLocalBook(book)) {
+    return formatBookCacheBadge(book, null)
+  }
+  if (!cacheOverviewLoaded.value) {
+    return null
+  }
+  return formatBookCacheBadge(book, cacheOverviewMap.value.get(book.bookUrl))
+}
+
+async function refreshCacheOverview() {
+  const seq = ++cacheFetchSeq
+  cacheOverviewFailed.value = false
+  try {
+    const list = await getCacheOverview()
+    if (disposed || seq !== cacheFetchSeq) return
+    const next = new Map<string, BookCacheStatusSummary>()
+    for (const item of list) {
+      next.set(item.bookUrl, {
+        cachedChapterCount: item.cachedChapterCount,
+        totalChapterCount: item.totalChapterCount,
+        failedCount: item.failedCount,
+      })
+    }
+    cacheOverviewMap.value = next
+    cacheOverviewLoaded.value = true
+    cacheOverviewFailed.value = false
+  } catch {
+    if (disposed || seq !== cacheFetchSeq) return
+    cacheOverviewFailed.value = true
+  }
+}
 
 function clearCancelTimer() {
   if (cancelTimer !== null) {
@@ -266,6 +367,8 @@ function resetBookProgress() {
   doneCount.value = 0
   chapterTitle.value = ''
   progressStage.value = ''
+  downloadedChapterCount.value = 0
+  missingChapterCount.value = 0
   failedChapterCount.value = 0
 }
 
@@ -277,6 +380,7 @@ function syncPreset() {
     shelfStore.editMode && shelfStore.selectedBookUrls.size > 0 ? shelfStore.selectedBookUrls : [],
   )
   pruneChapterRanges(chapterRanges, selectedUrls.value)
+  void refreshCacheOverview()
 }
 
 function toggle(url: string) {
@@ -360,6 +464,7 @@ async function startExport() {
       chapterRanges: rangesToExport,
       folder,
       taskId,
+      autoDownloadMissing: autoDownloadMissing.value,
     },
     {
       cancel: {
@@ -377,7 +482,11 @@ async function startExport() {
       done?: number
       total?: number
       stage?: ExportProgressStage
+      downloadedCount?: number
+      missingCount?: number
       failedChapters?: number
+      downloadedChapters?: number
+      skippedUncached?: number
       chapterTitle?: string
       path?: string
       error?: string
@@ -387,12 +496,19 @@ async function startExport() {
       doneCount.value = payload.done ?? doneCount.value
       chapterTotal.value = payload.total ?? chapterTotal.value
       progressStage.value = payload.stage ?? progressStage.value
+      downloadedChapterCount.value = payload.downloadedCount ?? downloadedChapterCount.value
+      missingChapterCount.value = payload.missingCount ?? missingChapterCount.value
       failedChapterCount.value = payload.failedChapters ?? failedChapterCount.value
       chapterTitle.value = payload.chapterTitle ?? ''
     } else if (payload.event === 'book_done') {
+      const parts: string[] = []
+      if ((payload.downloadedChapters ?? 0) > 0) parts.push(`自动下载 ${payload.downloadedChapters} 章`)
+      if ((payload.skippedUncached ?? 0) > 0) parts.push(`跳过 ${payload.skippedUncached} 章未下载`)
+      if ((payload.failedChapters ?? 0) > 0) parts.push(`${payload.failedChapters} 章失败`)
       doneItems.value.push({
         name: payload.bookName ?? '',
         path: payload.path ?? '',
+        meta: parts.join(' · ') || undefined,
         failedChapters: payload.failedChapters,
       })
       resetBookProgress()
@@ -407,6 +523,8 @@ async function startExport() {
       succeeded?: number
       failed?: number
       failedChapters?: number
+      downloadedChapters?: number
+      skippedUncached?: number
       folder?: string
       cancelled?: boolean
     }
@@ -414,6 +532,7 @@ async function startExport() {
     exporting.value = false
     cancelling.value = false
     closeStream()
+    void refreshCacheOverview()
     if (!payload.cancelled && (payload.failed ?? 0) > 0 && firstFailure) {
       runtimeError.value = `${firstFailure.name}：${firstFailure.error}`
     }
@@ -500,9 +619,15 @@ onUnmounted(() => {
 .book-item { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 8px 10px; border-radius: var(--radius-md); cursor: pointer; }
 .book-item:hover { background: var(--color-bg-elevated); }
 .book-item.selected { background: var(--color-primary-bg); }
-.book-item input { width: 15px; height: 15px; accent-color: var(--color-primary); }
-.book-name { flex: 1; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.book-author { max-width: 30%; overflow: hidden; font-size: 11px; color: var(--color-text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
+.book-item input { width: 15px; height: 15px; flex-shrink: 0; accent-color: var(--color-primary); }
+.book-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.book-name { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.book-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.book-author { min-width: 0; overflow: hidden; font-size: 11px; color: var(--color-text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
+.cache-badge { flex-shrink: 0; padding: 1px 6px; border-radius: 999px; font-size: 10px; line-height: 1.5; font-variant-numeric: tabular-nums; border: 1px solid transparent; }
+.cache-badge.tone-ready, .cache-badge.tone-local { background: rgba(22, 163, 74, .1); color: #15803d; border-color: rgba(22, 163, 74, .22); }
+.cache-badge.tone-partial { background: rgba(217, 119, 6, .1); color: #b45309; border-color: rgba(217, 119, 6, .22); }
+.cache-badge.tone-empty { background: var(--color-bg-sunken); color: var(--color-text-tertiary); border-color: var(--color-border); }
 .pane-actions { display: flex; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--color-border); }
 .pane-actions button { flex: 1; min-height: 32px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: transparent; color: var(--color-text-secondary); cursor: pointer; }
 .pane-actions button:hover:not(:disabled) { border-color: var(--color-primary-border); color: var(--color-primary); }
@@ -518,6 +643,14 @@ onUnmounted(() => {
 .format-options button strong { font-size: 15px; }
 .format-options button span, .panel-desc, .range-help { font-size: 12px; color: var(--color-text-tertiary); }
 .format-options button.active { border-color: var(--color-primary-border); background: var(--color-primary-bg); box-shadow: inset 0 0 0 1px var(--color-primary-border); }
+.auto-download-option { display: flex; align-items: flex-start; gap: 10px; margin-top: 12px; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: transparent; cursor: pointer; transition: border-color .15s ease, background .15s ease; }
+.auto-download-option.active { border-color: var(--color-primary-border); background: var(--color-primary-bg); }
+.auto-download-option input { width: 15px; height: 15px; margin-top: 2px; flex-shrink: 0; accent-color: var(--color-primary); }
+.auto-download-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.auto-download-text strong { font-size: 14px; font-weight: 600; color: var(--color-text); }
+.auto-download-text span { font-size: 12px; line-height: 1.45; color: var(--color-text-tertiary); }
+.done-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.done-item-meta { font-size: 11px; color: var(--color-primary); flex-shrink: 0; }
 .panel-desc { margin: 6px 0 12px; }
 .range-list { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto; }
 .range-row { display: grid; grid-template-columns: minmax(90px,34%) minmax(0,1fr); align-items: center; gap: 10px; }

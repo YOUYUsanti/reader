@@ -3,6 +3,7 @@ import {
   buildFromCurrentProgressRange,
   calcExportProgressPercent,
   estimateBookChapterSelection,
+  formatBookCacheBadge,
   formatExportCompletionMessage,
   formatExportSummary,
   isValidChapterRange,
@@ -10,7 +11,9 @@ import {
   parseChapterRangeSegments,
   pruneChapterRanges,
   resolveExportProgressHint,
+  resolveExportStageTitle,
   selectVisibleOrAllBooks,
+  summarizeSelectedCacheNeeds,
   toggleBookSelection,
   validateExportRanges,
 } from './exportBooks'
@@ -211,5 +214,78 @@ describe('normalizePickedExportFolder & resolveExportProgressHint', () => {
       .toEqual({ text: '已取消导出', type: 'warning' })
     expect(formatExportCompletionMessage({ succeeded: 2, failed: 0, cancelled: true }))
       .toEqual({ text: '已取消导出（已完成 2 本）', type: 'warning' })
+    expect(formatExportCompletionMessage({ succeeded: 1, failed: 0, downloadedChapters: 120, folder: 'D:/Out' }))
+      .toEqual({ text: '已导出 1 本到: D:/Out（自动下载 120 章）', type: 'success' })
+    expect(formatExportCompletionMessage({ succeeded: 1, failed: 0, skippedUncached: 50, folder: 'D:/Out' }))
+      .toEqual({ text: '已导出 1 本到: D:/Out（仅导出已缓存章节，跳过 50 章未下载）', type: 'warning' })
+  })
+})
+
+describe('cache badges, auto-download summary & stage titles', () => {
+  it('区分本地书、已下载、部分下载与未下载徽标', () => {
+    expect(formatBookCacheBadge({ bookUrl: 'local-txt:1', name: '本地书', origin: 'local-txt' }, null))
+      .toEqual({ label: '本地书', tone: 'local' })
+    expect(formatBookCacheBadge({ bookUrl: 'u1', name: 'A' }, { cachedChapterCount: 582, totalChapterCount: 582 }))
+      .toEqual({ label: '已下载', tone: 'ready' })
+    expect(formatBookCacheBadge({ bookUrl: 'u1', name: 'A' }, { cachedChapterCount: 39, totalChapterCount: 582 }))
+      .toEqual({ label: '已下 39/582', tone: 'partial' })
+    expect(formatBookCacheBadge({ bookUrl: 'u1', name: 'A' }, { cachedChapterCount: 12, totalChapterCount: 0 }))
+      .toEqual({ label: '已下 12 章', tone: 'partial' })
+    expect(formatBookCacheBadge({ bookUrl: 'u1', name: 'A' }, { cachedChapterCount: 0, totalChapterCount: 582 }))
+      .toEqual({ label: '未下载', tone: 'empty' })
+    expect(formatBookCacheBadge({ bookUrl: 'u1', name: 'A' }, null))
+      .toEqual({ label: '未下载', tone: 'empty' })
+  })
+
+  it('统计已选在线书的待下载章节数并忽略本地书', () => {
+    const cacheMap = new Map([
+      ['u1', { cachedChapterCount: 39, totalChapterCount: 582 }],
+      ['u2', { cachedChapterCount: 100, totalChapterCount: 100 }],
+      ['u3', { cachedChapterCount: 0, totalChapterCount: 0 }],
+    ])
+    const summary = summarizeSelectedCacheNeeds(
+      [
+        { bookUrl: 'u1', name: '天才俱乐部' },
+        { bookUrl: 'u2', name: '已全下' },
+        { bookUrl: 'u3', name: '未同步目录' },
+        { bookUrl: 'local-epub:9', name: '本地书', origin: 'local-epub' },
+      ],
+      cacheMap,
+    )
+    expect(summary).toEqual({
+      onlineBookCount: 3,
+      uncachedBookCount: 2,
+      knownMissingChapters: 543,
+      unknownTocBookCount: 1,
+    })
+  })
+
+  it('生成下载/重试阶段标题与详细进度提示', () => {
+    expect(resolveExportStageTitle('toc')).toBe('正在解析目录')
+    expect(resolveExportStageTitle('downloading')).toBe('正在自动下载缺失章节')
+    expect(resolveExportStageTitle('retrying')).toBe('正在自动重试失败章节')
+    expect(resolveExportStageTitle('content')).toBe('正在读取本地正文')
+    expect(resolveExportStageTitle('writing')).toBe('正在写入导出文件')
+    expect(resolveExportStageTitle('')).toBe('正在导出')
+
+    expect(
+      resolveExportProgressHint({
+        chapterTotal: 582,
+        chapterTitle: '第40章 新世界',
+        stage: 'downloading',
+        downloadedCount: 12,
+        missingCount: 543,
+        failedChapters: 1,
+      }),
+    ).toBe('已补下 12/543 章 · 第40章 新世界（1 章失败）')
+
+    expect(
+      resolveExportProgressHint({
+        chapterTotal: 582,
+        chapterTitle: '第4章 珂珂',
+        stage: 'retrying',
+        failedChapters: 3,
+      }),
+    ).toBe('重试补漏 · 第4章 珂珂（3 章失败）')
   })
 })

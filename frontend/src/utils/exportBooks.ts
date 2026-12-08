@@ -8,10 +8,31 @@
  * - 导出总进度百分比计算
  */
 
+import { isLocalBook } from './localBook'
+
 export interface ExportableBook {
   bookUrl: string
   name: string
+  origin?: string
   durChapterIndex?: number
+}
+
+export interface BookCacheStatusSummary {
+  cachedChapterCount: number
+  totalChapterCount: number
+  failedCount?: number
+}
+
+export interface BookCacheBadge {
+  label: string
+  tone: 'local' | 'ready' | 'partial' | 'empty'
+}
+
+export interface SelectedCacheSummary {
+  onlineBookCount: number
+  uncachedBookCount: number
+  knownMissingChapters: number
+  unknownTocBookCount: number
 }
 
 export interface ChapterRangeSegment {
@@ -256,13 +277,94 @@ export function normalizePickedExportFolder(
   return trimmed.length > 0 ? trimmed : null
 }
 
-export type ExportProgressStage = '' | 'toc' | 'content' | 'writing'
+export type ExportProgressStage = '' | 'toc' | 'downloading' | 'retrying' | 'content' | 'writing'
+
+/** 生成单本书在导出列表中的缓存状态徽标。 */
+export function formatBookCacheBadge(
+  book: ExportableBook,
+  status?: BookCacheStatusSummary | null,
+): BookCacheBadge {
+  if (isLocalBook({ origin: book.origin ?? '', bookUrl: book.bookUrl })) {
+    return { label: '本地书', tone: 'local' }
+  }
+  if (!status) {
+    return { label: '未下载', tone: 'empty' }
+  }
+  const cached = Math.max(0, status.cachedChapterCount)
+  const total = Math.max(0, status.totalChapterCount)
+  if (total > 0 && cached >= total) {
+    return { label: '已下载', tone: 'ready' }
+  }
+  if (cached > 0 && total > 0) {
+    return { label: `已下 ${cached}/${total}`, tone: 'partial' }
+  }
+  if (cached > 0) {
+    return { label: `已下 ${cached} 章`, tone: 'partial' }
+  }
+  return { label: '未下载', tone: 'empty' }
+}
+
+/** 统计已选书籍中的在线书待下载情况，供导出设置卡片提示。 */
+export function summarizeSelectedCacheNeeds(
+  selectedBooks: ReadonlyArray<ExportableBook>,
+  cacheMap: ReadonlyMap<string, BookCacheStatusSummary>,
+): SelectedCacheSummary {
+  let onlineBookCount = 0
+  let uncachedBookCount = 0
+  let knownMissingChapters = 0
+  let unknownTocBookCount = 0
+
+  for (const book of selectedBooks) {
+    if (isLocalBook({ origin: book.origin ?? '', bookUrl: book.bookUrl })) {
+      continue
+    }
+    onlineBookCount += 1
+    const status = cacheMap.get(book.bookUrl)
+    if (!status || status.totalChapterCount <= 0) {
+      uncachedBookCount += 1
+      unknownTocBookCount += 1
+      continue
+    }
+    const missing = Math.max(0, status.totalChapterCount - status.cachedChapterCount)
+    if (missing > 0) {
+      uncachedBookCount += 1
+      knownMissingChapters += missing
+    }
+  }
+
+  return {
+    onlineBookCount,
+    uncachedBookCount,
+    knownMissingChapters,
+    unknownTocBookCount,
+  }
+}
+
+/** 生成导出弹窗进度页顶部阶段标题。 */
+export function resolveExportStageTitle(stage?: ExportProgressStage): string {
+  switch (stage) {
+    case 'toc':
+      return '正在解析目录'
+    case 'downloading':
+      return '正在自动下载缺失章节'
+    case 'retrying':
+      return '正在自动重试失败章节'
+    case 'content':
+      return '正在读取本地正文'
+    case 'writing':
+      return '正在写入导出文件'
+    default:
+      return '正在导出'
+  }
+}
 
 /** 生成导出进度条下方的可读阶段提示，区分未收到后端 ACK 与真实后端阶段。 */
 export function resolveExportProgressHint(params: {
   chapterTotal: number
   chapterTitle: string
   stage?: ExportProgressStage
+  downloadedCount?: number
+  missingCount?: number
   failedChapters?: number
   cancelling?: boolean
 }): string {
@@ -271,6 +373,21 @@ export function resolveExportProgressHint(params: {
   const failedSuffix = (params.failedChapters ?? 0) > 0
     ? `（${params.failedChapters} 章失败）`
     : ''
+  if (params.stage === 'downloading') {
+    const missing = params.missingCount ?? 0
+    const downloaded = params.downloadedCount ?? 0
+    if (missing > 0 && downloaded > 0 && title) {
+      return `已补下 ${downloaded}/${missing} 章 · ${title}${failedSuffix}`
+    }
+    if (title) return `${title}${failedSuffix}`
+    return missing > 0
+      ? `正在自动下载缺失章节（${downloaded}/${missing}）…${failedSuffix}`
+      : `正在自动下载缺失章节…${failedSuffix}`
+  }
+  if (params.stage === 'retrying') {
+    if (title) return `重试补漏 · ${title}${failedSuffix}`
+    return `正在自动重试失败章节…${failedSuffix}`
+  }
   if (title) return `${title}${failedSuffix}`
   if (params.stage === 'toc') return '正在解析书籍目录…'
   if (params.stage === 'writing') return `正在写入导出文件…${failedSuffix}`
@@ -280,17 +397,21 @@ export function resolveExportProgressHint(params: {
   return '正在启动导出任务…'
 }
 
-/** 构造导出终态 Toast 文案与级别，区分取消、部分章节失败与整书失败。 */
+/** 构造导出终态 Toast 文案与级别，区分取消、自动补下、跳过未缓存、部分章节失败与整书失败。 */
 export function formatExportCompletionMessage(payload: {
   succeeded?: number
   failed?: number
   failedChapters?: number
+  downloadedChapters?: number
+  skippedUncached?: number
   folder?: string
   cancelled?: boolean
 }): { text: string; type: 'success' | 'warning' | 'error' } {
   const ok = payload.succeeded ?? 0
   const fail = payload.failed ?? 0
   const failedChapters = payload.failedChapters ?? 0
+  const downloadedChapters = payload.downloadedChapters ?? 0
+  const skippedUncached = payload.skippedUncached ?? 0
   const folder = payload.folder ?? ''
 
   if (payload.cancelled) {
@@ -309,6 +430,18 @@ export function formatExportCompletionMessage(payload: {
     return {
       text: `已导出 ${ok} 本到: ${folder}（${failedChapters} 章抓取失败已留空）`,
       type: 'warning',
+    }
+  }
+  if (skippedUncached > 0) {
+    return {
+      text: `已导出 ${ok} 本到: ${folder}（仅导出已缓存章节，跳过 ${skippedUncached} 章未下载）`,
+      type: 'warning',
+    }
+  }
+  if (downloadedChapters > 0) {
+    return {
+      text: `已导出 ${ok} 本到: ${folder}（自动下载 ${downloadedChapters} 章）`,
+      type: 'success',
     }
   }
   return {

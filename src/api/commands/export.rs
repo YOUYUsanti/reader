@@ -1,6 +1,6 @@
 //! 批量导出书架书籍为 txt / epub。进度通过 IPC Channel 逐章推送。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -355,6 +355,10 @@ pub async fn cancel_export_books(
     Ok(ApiResponse::ok(json!({ "cancelled": cancelled })))
 }
 
+fn default_auto_download_missing() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportBooksRequest {
@@ -368,6 +372,10 @@ pub struct ExportBooksRequest {
     /// 前端生成的任务 ID，供 `cancel_export_books` 真正中断正在运行的导出任务。
     #[serde(default)]
     pub task_id: Option<String>,
+    /// 在线书导出前若存在未缓存章节，是否自动先下载缓存再导出（默认 true）。
+    /// 为 false 时，在线书仅导出本地已缓存章节，跳过未下载章节。
+    #[serde(default = "default_auto_download_missing")]
+    pub auto_download_missing: bool,
 }
 
 /// 校验并规整前端传入的目标导出目录。
@@ -386,18 +394,89 @@ fn validate_export_folder(raw: &str) -> Result<PathBuf, AppError> {
     Ok(path)
 }
 
-/// 章节内容的获取方式: 本地书直接读文件, 在线书带 BookSource 走抓取+缓存。
+/// 章节内容的获取方式: 本地书直接读文件, 在线书带 BookSource 走抓取+缓存，纯缓存模式不依赖在线书源。
 #[derive(Clone)]
 enum Fetcher {
     LocalTxt,
     LocalEpub,
-    Online(crate::model::book_source::BookSource),
+    Online(Arc<crate::model::book_source::BookSource>),
+    OnlineCacheOnly,
 }
 
 struct ExportBookResult {
     path: String,
     chapter_count: usize,
     failed_chapters: usize,
+    downloaded_chapters: usize,
+    cached_chapters: usize,
+    skipped_uncached: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ChapterCachePartition {
+    volume_indices: Vec<usize>,
+    cached_indices: Vec<usize>,
+    missing_indices: Vec<usize>,
+}
+
+/// 将目标导出章节划分为分卷标题、已缓存章节与未下载章节。
+fn partition_chapter_indices(
+    chapters: &[BookChapter],
+    cached_urls: &HashSet<String>,
+) -> ChapterCachePartition {
+    let mut part = ChapterCachePartition::default();
+    for (idx, ch) in chapters.iter().enumerate() {
+        if ch.is_volume {
+            part.volume_indices.push(idx);
+        } else if cached_urls.contains(&ch.url) {
+            part.cached_indices.push(idx);
+        } else {
+            part.missing_indices.push(idx);
+        }
+    }
+    part
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UniqueChapterGroup {
+    url: String,
+    title: String,
+    indices: Vec<usize>,
+}
+
+/// 按章节 URL 去重分组（保留首次出现顺序与全部目录槽位），避免重复 URL 并发重抓或造成缓存清单状态矛盾。
+fn group_indices_by_url(
+    chapters: &[BookChapter],
+    target_indices: &[usize],
+) -> Vec<UniqueChapterGroup> {
+    let mut groups: Vec<UniqueChapterGroup> = Vec::new();
+    let mut index_by_url: HashMap<String, usize> = HashMap::new();
+    for &ci in target_indices {
+        let ch = &chapters[ci];
+        if let Some(&pos) = index_by_url.get(&ch.url) {
+            groups[pos].indices.push(ci);
+        } else {
+            let pos = groups.len();
+            index_by_url.insert(ch.url.clone(), pos);
+            groups.push(UniqueChapterGroup {
+                url: ch.url.clone(),
+                title: ch.title.clone(),
+                indices: vec![ci],
+            });
+        }
+    }
+    groups
+}
+
+/// 决定首轮自动下载后是否对失败章节执行一次自动补漏重试：
+/// - 若存在部分成功章节（说明书源可达），则对失败章做一轮重试；
+/// - 若全部失败但待下载总量不超过 30 章，也做一轮重试；
+/// - 若大批量（>30 章）首轮 100% 全部失败，直接结束避免加倍空等。
+fn should_retry_failed_chapters(failed_count: usize, missing_total: usize) -> bool {
+    if failed_count == 0 || missing_total == 0 {
+        return false;
+    }
+    failed_count < missing_total || missing_total <= 30
 }
 
 #[tauri::command]
@@ -470,6 +549,7 @@ pub async fn export_books_sse(
     let books = req.books;
     let fmt = format;
     let chapter_ranges = req.chapter_ranges;
+    let auto_download_missing = req.auto_download_missing;
     let on_event_clone = on_event.clone();
     let cancel_token = cancel_guard.token();
     tokio::spawn(async move {
@@ -479,6 +559,8 @@ pub async fn export_books_sse(
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         let mut failed_chapters_total = 0usize;
+        let mut downloaded_chapters_total = 0usize;
+        let mut skipped_uncached_total = 0usize;
         let mut cancelled = false;
         for (book_index, book) in books.iter().enumerate() {
             if cancel_token.is_cancelled() {
@@ -497,6 +579,7 @@ pub async fn export_books_sse(
                 chapter_range,
                 &fmt,
                 &folder,
+                auto_download_missing,
                 &on_event_clone,
                 book_index,
                 &cancel_token,
@@ -506,6 +589,8 @@ pub async fn export_books_sse(
                 Ok(res) => {
                     succeeded += 1;
                     failed_chapters_total += res.failed_chapters;
+                    downloaded_chapters_total += res.downloaded_chapters;
+                    skipped_uncached_total += res.skipped_uncached;
                     let _ = on_event_clone.send(json!({
                         "event": "book_done",
                         "bookIndex": book_index,
@@ -513,6 +598,9 @@ pub async fn export_books_sse(
                         "path": res.path,
                         "chapters": res.chapter_count,
                         "failedChapters": res.failed_chapters,
+                        "downloadedChapters": res.downloaded_chapters,
+                        "cachedChapters": res.cached_chapters,
+                        "skippedUncached": res.skipped_uncached,
                     }));
                 }
                 Err(err) => {
@@ -543,6 +631,8 @@ pub async fn export_books_sse(
             "succeeded": succeeded,
             "failed": failed,
             "failedChapters": failed_chapters_total,
+            "downloadedChapters": downloaded_chapters_total,
+            "skippedUncached": skipped_uncached_total,
             "folder": folder.to_string_lossy(),
             "cancelled": cancelled,
         }));
@@ -551,6 +641,171 @@ pub async fn export_books_sse(
     Ok(())
 }
 
+const EXPORT_CONCURRENCY: usize = 16;
+
+struct OnlineBatchDownloadOutcome {
+    succeeded_urls: Vec<String>,
+    failed_groups: Vec<(UniqueChapterGroup, String)>,
+    downloaded_chapters: usize,
+}
+
+/// 按唯一 URL 并发下载一批缺失在线章节并写入本地缓存，再回填该 URL 对应的全部目录槽位；
+/// 中途取消时同样带回已成功下载的 URL 列表以同步缓存清单。
+#[allow(clippy::too_many_arguments)]
+async fn download_online_chapters_batch(
+    state: &AppState,
+    user_ns: &str,
+    book: &Book,
+    source: &Arc<crate::model::book_source::BookSource>,
+    chapters: &[BookChapter],
+    target_groups: &[UniqueChapterGroup],
+    results: &mut [Option<(String, String)>],
+    stage: &str,
+    base_done: usize,
+    total: usize,
+    missing_total: usize,
+    initial_downloaded: usize,
+    on_event: &Channel<Value>,
+    book_index: usize,
+    cancel: &ExportCancelToken,
+    cancel_signal: &CancelSignal,
+) -> Result<OnlineBatchDownloadOutcome, (AppError, Vec<String>)> {
+    let mut tasks: JoinSet<(usize, Result<String, AppError>)> = JoinSet::new();
+    let mut next_pos = 0usize;
+    let mut completed_chapters = 0usize;
+    let mut downloaded_chapters = 0usize;
+    let mut failed_chapter_count = 0usize;
+    let mut succeeded_urls = Vec::new();
+    let mut failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
+    let is_retry = stage == "retrying";
+    let retry_chapter_total: usize = target_groups.iter().map(|g| g.indices.len()).sum();
+
+    while next_pos < target_groups.len() || !tasks.is_empty() {
+        if cancel.is_cancelled() {
+            tasks.abort_all();
+            return Err((
+                AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
+                succeeded_urls,
+            ));
+        }
+
+        while tasks.len() < EXPORT_CONCURRENCY && next_pos < target_groups.len() {
+            let group_idx = next_pos;
+            let group = &target_groups[group_idx];
+            let svc = state.clone();
+            let user_ns_owned = user_ns.to_string();
+            let book_url_owned = book.book_url.clone();
+            let source_clone = Arc::clone(source);
+            let ch_url = group.url.clone();
+            let chapter_cancel = cancel_signal.clone();
+            tasks.spawn(async move {
+                let content = match tokio::time::timeout(
+                    EXPORT_CHAPTER_TIMEOUT,
+                    svc.book_service.get_content_cancellable(
+                        &user_ns_owned,
+                        &book_url_owned,
+                        source_clone.as_ref(),
+                        &ch_url,
+                        Some(&chapter_cancel),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(AppError::BadRequest(format!(
+                        "章节下载超时（{} 秒）",
+                        EXPORT_CHAPTER_TIMEOUT.as_secs()
+                    ))),
+                };
+                (group_idx, content)
+            });
+            next_pos += 1;
+        }
+
+        if tasks.is_empty() {
+            break;
+        }
+
+        let res = tokio::select! {
+            _ = cancel.wait_cancelled() => {
+                tasks.abort_all();
+                return Err((
+                    AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
+                    succeeded_urls,
+                ));
+            }
+            joined = tasks.join_next() => match joined {
+                Some(Ok(r)) => r,
+                Some(Err(join_err)) => {
+                    completed_chapters += 1;
+                    tracing::warn!("export chapter download task join error: {join_err}");
+                    continue;
+                }
+                None => break,
+            },
+        };
+
+        let (group_idx, content_res) = res;
+        let group = &target_groups[group_idx];
+        let slot_count = group.indices.len();
+        completed_chapters += slot_count;
+
+        match content_res {
+            Ok(c) => {
+                let plain = crate::export::html_to_plain_text(&c);
+                for &ci in &group.indices {
+                    results[ci] = Some((chapters[ci].title.clone(), plain.clone()));
+                }
+                succeeded_urls.push(group.url.clone());
+                downloaded_chapters += slot_count;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    tasks.abort_all();
+                    return Err((
+                        AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()),
+                        succeeded_urls,
+                    ));
+                }
+                let reason = err.to_string();
+                tracing::debug!(
+                    "export chapter download failed (stage={stage}, url={}, title={}): {reason}",
+                    group.url,
+                    group.title
+                );
+                failed_chapter_count += slot_count;
+                failed_groups.push((group.clone(), reason));
+            }
+        }
+
+        let done = (base_done + completed_chapters).min(total);
+        let failed_so_far = if is_retry {
+            retry_chapter_total.saturating_sub(downloaded_chapters)
+        } else {
+            failed_chapter_count
+        };
+        let _ = on_event.send(json!({
+            "event": "progress",
+            "bookIndex": book_index,
+            "bookName": book.name,
+            "done": done,
+            "total": total,
+            "stage": stage,
+            "missingCount": missing_total,
+            "downloadedCount": initial_downloaded + downloaded_chapters,
+            "failedChapters": failed_so_far,
+            "chapterTitle": group.title,
+        }));
+    }
+
+    Ok(OnlineBatchDownloadOutcome {
+        succeeded_urls,
+        failed_groups,
+        downloaded_chapters,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn export_one(
     state: &AppState,
     user_ns: &str,
@@ -558,6 +813,7 @@ async fn export_one(
     chapter_range: &str,
     format: &str,
     folder: &Path,
+    auto_download_missing: bool,
     on_event: &Channel<Value>,
     book_index: usize,
     cancel: &ExportCancelToken,
@@ -579,14 +835,14 @@ async fn export_one(
 
     let cancel_signal = cancel.cancel_signal();
 
-    // 1. 解析章节目录与内容获取方式（支持中途取消立刻唤醒 + 超时兜底）。
-    let (chapters, fetcher) = tokio::select! {
+    // 1. 解析章节目录与内容获取方式（支持中途取消立刻唤醒 + 超时兜底；纯缓存模式优先离线读本地清单）。
+    let (all_chapters, fetcher) = tokio::select! {
         _ = cancel.wait_cancelled() => {
             return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
         }
         res = tokio::time::timeout(
             EXPORT_TOC_TIMEOUT,
-            resolve_chapters(state, user_ns, book, &cancel_signal),
+            resolve_chapters(state, user_ns, book, auto_download_missing, &cancel_signal),
         ) => {
             match res {
                 Ok(inner) => inner?,
@@ -603,175 +859,558 @@ async fn export_one(
         return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
     }
 
+    // 在线书同步一次完整目录到缓存清单，保证导出补下的章节与「缓存管理」完全互通。
+    if matches!(fetcher, Fetcher::Online(_)) {
+        if let Err(err) = state
+            .book_service
+            .rebuild_cache_manifest(user_ns, book, &all_chapters)
+            .await
+        {
+            tracing::warn!("export rebuild_cache_manifest failed: {err}");
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+        }
+    }
+
     let chapters = if chapter_range.trim().is_empty() {
-        chapters
+        all_chapters
     } else {
-        let indices = parse_chapter_ranges(chapter_range, chapters.len())
+        let indices = parse_chapter_ranges(chapter_range, all_chapters.len())
             .map_err(AppError::BadRequest)?;
         if indices.is_empty() {
             return Err(AppError::BadRequest("自定义章节为空".to_string()));
         }
         indices
             .into_iter()
-            .filter_map(|index| chapters.get(index).cloned())
+            .filter_map(|index| all_chapters.get(index).cloned())
             .collect()
     };
     if chapters.is_empty() {
         return Err(AppError::BadRequest("该书无章节, 无法导出".to_string()));
     }
 
-    // 目录就绪后立刻推送首帧总章数，明确通知前端已过目录阶段。
-    const EXPORT_CONCURRENCY: usize = 16;
     let total = chapters.len();
-    let _ = on_event.send(json!({
-        "event": "progress",
-        "bookIndex": book_index,
-        "bookName": book.name,
-        "done": 0,
-        "total": total,
-        "stage": "content",
-        "chapterTitle": "正在抓取章节正文…",
-    }));
-
-    // 2. 并发拉取正文 (spawn-join 交错, JoinSet 限并发度); get_content 自带缓存,
-    //    命中即返回。进度在 join 步发单调递增的 done 计数, 避免乱序完成导致进度条回跳。
     let mut results: Vec<Option<(String, String)>> = vec![None; total];
-    let mut tasks: JoinSet<(usize, String, Result<String, AppError>)> = JoinSet::new();
-    let mut next_ci = 0usize;
-    let mut done = 0usize;
     let mut failed_chapters = 0usize;
+    let mut downloaded_chapters = 0usize;
+    let cached_chapters: usize;
+    let mut skipped_uncached = 0usize;
 
-    while next_ci < chapters.len() || !tasks.is_empty() {
-        if cancel.is_cancelled() {
-            tasks.abort_all();
-            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
-        }
-        // 派发新任务, 直到达到并发上限或章节用完。
-        while tasks.len() < EXPORT_CONCURRENCY && next_ci < chapters.len() {
-            let ch = &chapters[next_ci];
-            let ci = next_ci;
-            let svc = state.clone();
-            let user_ns_owned = user_ns.to_string();
-            let book_url_owned = book.book_url.clone();
-            let ch_url = ch.url.clone();
-            let ch_title = ch.title.clone();
-            let fetcher_clone = fetcher.clone();
-            let chapter_cancel = cancel_signal.clone();
-            tasks.spawn(async move {
-                let content = match &fetcher_clone {
-                    Fetcher::LocalTxt => {
-                        svc.local_txt_book_service
-                            .get_content(&user_ns_owned, &ch_url)
-                            .await
-                    }
-                    Fetcher::LocalEpub => {
-                        svc.local_epub_book_service
-                            .get_content(&user_ns_owned, &ch_url)
-                            .await
-                    }
-                    Fetcher::Online(source) => {
-                        match tokio::time::timeout(
-                            EXPORT_CHAPTER_TIMEOUT,
-                            svc.book_service.get_content_cancellable(
-                                &user_ns_owned,
-                                &book_url_owned,
-                                source,
-                                &ch_url,
-                                Some(&chapter_cancel),
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(_) => Err(AppError::BadRequest(format!(
-                                "章节抓取超时（{} 秒）",
-                                EXPORT_CHAPTER_TIMEOUT.as_secs()
-                            ))),
-                        }
+    match &fetcher {
+        Fetcher::Online(source) => {
+            let non_volume_urls: Vec<String> = chapters
+                .iter()
+                .filter(|ch| !ch.is_volume)
+                .map(|ch| ch.url.clone())
+                .collect();
+            let exportable_total = non_volume_urls.len();
+            if exportable_total == 0 {
+                return Err(AppError::BadRequest(
+                    "所选范围内没有可导出的正文章节".to_string(),
+                ));
+            }
+            let cached_set: HashSet<String> = state
+                .book_service
+                .cached_chapter_urls(user_ns, &book.book_url, &non_volume_urls)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let partition = partition_chapter_indices(&chapters, &cached_set);
+            cached_chapters = partition.cached_indices.len();
+
+            for &ci in &partition.volume_indices {
+                results[ci] = Some((chapters[ci].title.clone(), String::new()));
+            }
+
+            // 2a. 若有未下载章节，按唯一 URL 先自动下载并写入本地缓存（已缓存章节跳过不重复下载）。
+            let missing_total = partition.missing_indices.len();
+            let missing_groups = group_indices_by_url(&chapters, &partition.missing_indices);
+            let mut all_succeeded_urls: Vec<String> = Vec::new();
+            let mut final_failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
+
+            if !missing_groups.is_empty() {
+                let _ = on_event.send(json!({
+                    "event": "progress",
+                    "bookIndex": book_index,
+                    "bookName": book.name,
+                    "done": cached_chapters,
+                    "total": total,
+                    "stage": "downloading",
+                    "cachedCount": cached_chapters,
+                    "missingCount": missing_total,
+                    "downloadedCount": 0,
+                    "failedChapters": 0,
+                    "chapterTitle": format!("检测到 {missing_total} 章未下载，正在自动下载…"),
+                }));
+
+                let pass1 = match download_online_chapters_batch(
+                    state,
+                    user_ns,
+                    book,
+                    source,
+                    &chapters,
+                    &missing_groups,
+                    &mut results,
+                    "downloading",
+                    cached_chapters,
+                    total,
+                    missing_total,
+                    0,
+                    on_event,
+                    book_index,
+                    cancel,
+                    &cancel_signal,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err((err, partial_ok)) => {
+                        state
+                            .book_service
+                            .clear_chapter_cache_failures(user_ns, &book.book_url, &partial_ok)
+                            .await;
+                        return Err(err);
                     }
                 };
-                (ci, ch_title, content)
-            });
-            next_ci += 1;
-        }
-        if tasks.is_empty() {
-            break;
-        }
-        // 等一个完成或收到取消信号立刻中止剩余在途任务。
-        let res = tokio::select! {
-            _ = cancel.wait_cancelled() => {
-                tasks.abort_all();
-                return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
-            }
-            joined = tasks.join_next() => match joined {
-                Some(Ok(r)) => r,
-                Some(Err(join_err)) => {
-                    done += 1;
-                    failed_chapters += 1;
-                    tracing::warn!("export chapter task join error: {join_err}");
-                    continue;
+                all_succeeded_urls.extend(pass1.succeeded_urls);
+                downloaded_chapters += pass1.downloaded_chapters;
+                final_failed_groups = pass1.failed_groups;
+
+                // 2b. 首轮若有零星失败章节，自动按唯一 URL 做一次补漏重试。
+                let pass1_failed_chapters: usize = final_failed_groups
+                    .iter()
+                    .map(|(g, _)| g.indices.len())
+                    .sum();
+                if !cancel.is_cancelled()
+                    && should_retry_failed_chapters(pass1_failed_chapters, missing_total)
+                {
+                    let retry_groups: Vec<UniqueChapterGroup> = final_failed_groups
+                        .iter()
+                        .map(|(g, _)| g.clone())
+                        .collect();
+                    let _ = on_event.send(json!({
+                        "event": "progress",
+                        "bookIndex": book_index,
+                        "bookName": book.name,
+                        "done": total.saturating_sub(pass1_failed_chapters),
+                        "total": total,
+                        "stage": "retrying",
+                        "missingCount": missing_total,
+                        "downloadedCount": downloaded_chapters,
+                        "failedChapters": pass1_failed_chapters,
+                        "chapterTitle": format!("正在自动重试 {pass1_failed_chapters} 章下载失败的章节…"),
+                    }));
+
+                    tokio::select! {
+                        _ = cancel.wait_cancelled() => {
+                            state
+                                .book_service
+                                .clear_chapter_cache_failures(user_ns, &book.book_url, &all_succeeded_urls)
+                                .await;
+                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+
+                    let pass2 = match download_online_chapters_batch(
+                        state,
+                        user_ns,
+                        book,
+                        source,
+                        &chapters,
+                        &retry_groups,
+                        &mut results,
+                        "retrying",
+                        total.saturating_sub(pass1_failed_chapters),
+                        total,
+                        missing_total,
+                        downloaded_chapters,
+                        on_event,
+                        book_index,
+                        cancel,
+                        &cancel_signal,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err((err, partial_ok)) => {
+                            all_succeeded_urls.extend(partial_ok);
+                            state
+                                .book_service
+                                .clear_chapter_cache_failures(
+                                    user_ns,
+                                    &book.book_url,
+                                    &all_succeeded_urls,
+                                )
+                                .await;
+                            return Err(err);
+                        }
+                    };
+                    all_succeeded_urls.extend(pass2.succeeded_urls);
+                    downloaded_chapters += pass2.downloaded_chapters;
+                    final_failed_groups = pass2.failed_groups;
                 }
-                None => break,
-            },
-        };
-        done += 1;
-        let (ci, title, content_res) = res;
-        let content = match content_res {
-            Ok(c) => crate::export::html_to_plain_text(&c),
-            Err(err) => {
+
+                // 将本次自动下载结果同步回缓存清单，失败章也可在缓存管理中直接重试。
+                state
+                    .book_service
+                    .clear_chapter_cache_failures(user_ns, &book.book_url, &all_succeeded_urls)
+                    .await;
+                let failed_manifest_entries: Vec<(BookChapter, String)> = final_failed_groups
+                    .iter()
+                    .filter_map(|(group, reason)| {
+                        group
+                            .indices
+                            .first()
+                            .map(|&ci| (chapters[ci].clone(), reason.clone()))
+                    })
+                    .collect();
+                state
+                    .book_service
+                    .record_chapter_cache_failures(
+                        user_ns,
+                        &book.book_url,
+                        &failed_manifest_entries,
+                        false,
+                    )
+                    .await;
+
+                for (group, _) in &final_failed_groups {
+                    for &ci in &group.indices {
+                        results[ci] = Some((chapters[ci].title.clone(), String::new()));
+                        failed_chapters += 1;
+                    }
+                }
+            }
+
+            // 2c. 读取本地已缓存章节（已全部缓存时逐章汇报进度，刚补下完则快速汇总）。
+            if !partition.cached_indices.is_empty() {
+                let cached_only_progress = missing_total == 0;
+                if cached_only_progress {
+                    let _ = on_event.send(json!({
+                        "event": "progress",
+                        "bookIndex": book_index,
+                        "bookName": book.name,
+                        "done": 0,
+                        "total": total,
+                        "stage": "content",
+                        "cachedCount": cached_chapters,
+                        "missingCount": 0,
+                        "downloadedCount": 0,
+                        "failedChapters": failed_chapters,
+                        "chapterTitle": "本地缓存已就绪，正在读取章节…",
+                    }));
+                } else {
+                    let _ = on_event.send(json!({
+                        "event": "progress",
+                        "bookIndex": book_index,
+                        "bookName": book.name,
+                        "done": total,
+                        "total": total,
+                        "stage": "content",
+                        "cachedCount": cached_chapters,
+                        "missingCount": missing_total,
+                        "downloadedCount": downloaded_chapters,
+                        "failedChapters": failed_chapters,
+                        "chapterTitle": "下载完成，正在汇总本地缓存章节…",
+                    }));
+                }
+
+                for (step, &ci) in partition.cached_indices.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                    }
+                    let ch = &chapters[ci];
+                    let content_res = match tokio::time::timeout(
+                        EXPORT_CHAPTER_TIMEOUT,
+                        state.book_service.get_content_cancellable(
+                            user_ns,
+                            &book.book_url,
+                            source.as_ref(),
+                            &ch.url,
+                            Some(&cancel_signal),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(AppError::BadRequest(format!(
+                            "读取章节超时（{} 秒）",
+                            EXPORT_CHAPTER_TIMEOUT.as_secs()
+                        ))),
+                    };
+                    let text = match content_res {
+                        Ok(c) => crate::export::html_to_plain_text(&c),
+                        Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err(AppError::BadRequest(
+                                    EXPORT_CANCELLED_MSG.to_string(),
+                                ));
+                            }
+                            failed_chapters += 1;
+                            tracing::debug!(
+                                "export cached chapter read failed (ci={ci}, title={}): {err}",
+                                ch.title
+                            );
+                            String::new()
+                        }
+                    };
+                    results[ci] = Some((ch.title.clone(), text));
+                    if cached_only_progress {
+                        let done = (step + 1 + partition.volume_indices.len()).min(total);
+                        let _ = on_event.send(json!({
+                            "event": "progress",
+                            "bookIndex": book_index,
+                            "bookName": book.name,
+                            "done": done,
+                            "total": total,
+                            "stage": "content",
+                            "cachedCount": cached_chapters,
+                            "missingCount": 0,
+                            "downloadedCount": 0,
+                            "failedChapters": failed_chapters,
+                            "chapterTitle": ch.title,
+                        }));
+                    }
+                }
+            }
+
+            // 兜底统计任何因异常未能填槽的非分卷章节。
+            let missing_slots = chapters
+                .iter()
+                .enumerate()
+                .filter(|(idx, ch)| !ch.is_volume && results[*idx].is_none())
+                .count();
+            failed_chapters = failed_chapters.saturating_add(missing_slots);
+
+            if failed_chapters >= exportable_total {
+                return Err(AppError::BadRequest(format!(
+                    "全部 {exportable_total} 章正文下载失败，未写入空文件，请检查书源或网络"
+                )));
+            }
+        }
+        Fetcher::OnlineCacheOnly => {
+            // 仅导出本地已缓存章节，跳过未下载章节（完全离线，不依赖书源与正文网络请求）。
+            let non_volume_urls: Vec<String> = chapters
+                .iter()
+                .filter(|ch| !ch.is_volume)
+                .map(|ch| ch.url.clone())
+                .collect();
+            let exportable_total = non_volume_urls.len();
+            if exportable_total == 0 {
+                return Err(AppError::BadRequest(
+                    "所选范围内没有可导出的正文章节".to_string(),
+                ));
+            }
+            let cached_set: HashSet<String> = state
+                .book_service
+                .cached_chapter_urls(user_ns, &book.book_url, &non_volume_urls)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let partition = partition_chapter_indices(&chapters, &cached_set);
+            skipped_uncached = partition.missing_indices.len();
+            if partition.cached_indices.is_empty() {
+                return Err(AppError::BadRequest(
+                    "该书暂无本地已下载章节，请开启「导出前自动下载未缓存章节」后再试"
+                        .to_string(),
+                ));
+            }
+            let cached_total = partition.cached_indices.len();
+            let _ = on_event.send(json!({
+                "event": "progress",
+                "bookIndex": book_index,
+                "bookName": book.name,
+                "done": 0,
+                "total": cached_total,
+                "stage": "content",
+                "cachedCount": cached_total,
+                "missingCount": skipped_uncached,
+                "downloadedCount": 0,
+                "failedChapters": 0,
+                "chapterTitle": "正在读取本地已缓存章节…",
+            }));
+            let mut loaded_cached = 0usize;
+            for (step, &ci) in partition.cached_indices.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                }
+                let ch = &chapters[ci];
+                match state
+                    .book_service
+                    .get_cached_content(user_ns, &book.book_url, &ch.url)
+                    .await
+                {
+                    Ok(Some(c)) => {
+                        results[ci] =
+                            Some((ch.title.clone(), crate::export::html_to_plain_text(&c)));
+                        loaded_cached += 1;
+                    }
+                    Ok(None) => {
+                        skipped_uncached += 1;
+                    }
+                    Err(err) => {
+                        failed_chapters += 1;
+                        tracing::debug!(
+                            "export cache-only read failed (ci={ci}, title={}): {err}",
+                            ch.title
+                        );
+                    }
+                }
+                let _ = on_event.send(json!({
+                    "event": "progress",
+                    "bookIndex": book_index,
+                    "bookName": book.name,
+                    "done": step + 1,
+                    "total": cached_total,
+                    "stage": "content",
+                    "cachedCount": loaded_cached,
+                    "missingCount": skipped_uncached,
+                    "downloadedCount": 0,
+                    "failedChapters": failed_chapters,
+                    "chapterTitle": ch.title,
+                }));
+            }
+            cached_chapters = loaded_cached;
+            if loaded_cached == 0 {
+                return Err(AppError::BadRequest(
+                    "本地已缓存章节为空，未写入空文件，请开启「导出前自动下载未缓存章节」后再试"
+                        .to_string(),
+                ));
+            }
+        }
+        Fetcher::LocalTxt | Fetcher::LocalEpub => {
+            let _ = on_event.send(json!({
+                "event": "progress",
+                "bookIndex": book_index,
+                "bookName": book.name,
+                "done": 0,
+                "total": total,
+                "stage": "content",
+                "chapterTitle": "正在读取本地书籍章节…",
+            }));
+            let mut tasks: JoinSet<(usize, String, Result<String, AppError>)> = JoinSet::new();
+            let mut next_ci = 0usize;
+            let mut done = 0usize;
+
+            while next_ci < chapters.len() || !tasks.is_empty() {
                 if cancel.is_cancelled() {
                     tasks.abort_all();
                     return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
                 }
-                failed_chapters += 1;
-                tracing::debug!("export chapter failed (ci={ci}, title={title}): {err}");
-                String::new()
+                while tasks.len() < EXPORT_CONCURRENCY && next_ci < chapters.len() {
+                    let ch = &chapters[next_ci];
+                    let ci = next_ci;
+                    let svc = state.clone();
+                    let user_ns_owned = user_ns.to_string();
+                    let ch_url = ch.url.clone();
+                    let ch_title = ch.title.clone();
+                    let fetcher_clone = fetcher.clone();
+                    tasks.spawn(async move {
+                        let content = match &fetcher_clone {
+                            Fetcher::LocalTxt => {
+                                svc.local_txt_book_service
+                                    .get_content(&user_ns_owned, &ch_url)
+                                    .await
+                            }
+                            Fetcher::LocalEpub => {
+                                svc.local_epub_book_service
+                                    .get_content(&user_ns_owned, &ch_url)
+                                    .await
+                            }
+                            Fetcher::Online(_) | Fetcher::OnlineCacheOnly => unreachable!(),
+                        };
+                        (ci, ch_title, content)
+                    });
+                    next_ci += 1;
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                let res = tokio::select! {
+                    _ = cancel.wait_cancelled() => {
+                        tasks.abort_all();
+                        return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                    }
+                    joined = tasks.join_next() => match joined {
+                        Some(Ok(r)) => r,
+                        Some(Err(join_err)) => {
+                            done += 1;
+                            failed_chapters += 1;
+                            tracing::warn!("export local chapter task join error: {join_err}");
+                            continue;
+                        }
+                        None => break,
+                    },
+                };
+                done += 1;
+                let (ci, title, content_res) = res;
+                let content = match content_res {
+                    Ok(c) => crate::export::html_to_plain_text(&c),
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            tasks.abort_all();
+                            return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
+                        }
+                        failed_chapters += 1;
+                        tracing::debug!("export local chapter failed (ci={ci}, title={title}): {err}");
+                        String::new()
+                    }
+                };
+                results[ci] = Some((title.clone(), content));
+                let _ = on_event.send(json!({
+                    "event": "progress",
+                    "bookIndex": book_index,
+                    "bookName": book.name,
+                    "done": done,
+                    "total": total,
+                    "stage": "content",
+                    "failedChapters": failed_chapters,
+                    "chapterTitle": title,
+                }));
             }
-        };
-        results[ci] = Some((title.clone(), content));
-        let _ = on_event.send(json!({
-            "event": "progress",
-            "bookIndex": book_index,
-            "bookName": book.name,
-            "done": done,
-            "total": total,
-            "stage": "content",
-            "failedChapters": failed_chapters,
-            "chapterTitle": title,
-        }));
+            cached_chapters = total.saturating_sub(failed_chapters);
+            if total > 0 && failed_chapters >= total {
+                return Err(AppError::BadRequest(format!(
+                    "全部 {total} 章正文读取失败，未写入空文件"
+                )));
+            }
+        }
     }
 
     if cancel.is_cancelled() {
         return Err(AppError::BadRequest(EXPORT_CANCELLED_MSG.to_string()));
     }
 
-    if total > 0 && failed_chapters >= total {
-        return Err(AppError::BadRequest(format!(
-            "全部 {total} 章正文抓取失败，未写入空文件，请检查书源或网络"
-        )));
-    }
-
-    let collected: Vec<(String, String)> = results
-        .into_iter()
-        .enumerate()
-        .map(|(idx, slot)| {
-            slot.unwrap_or_else(|| {
-                let fallback_title = chapters
-                    .get(idx)
-                    .map(|ch| ch.title.clone())
-                    .unwrap_or_else(|| format!("第 {} 章", idx + 1));
-                (fallback_title, String::new())
+    let collected: Vec<(String, String)> = if matches!(fetcher, Fetcher::OnlineCacheOnly) {
+        results.into_iter().flatten().collect()
+    } else {
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                slot.unwrap_or_else(|| {
+                    let fallback_title = chapters
+                        .get(idx)
+                        .map(|ch| ch.title.clone())
+                        .unwrap_or_else(|| format!("第 {} 章", idx + 1));
+                    (fallback_title, String::new())
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let _ = on_event.send(json!({
         "event": "progress",
         "bookIndex": book_index,
         "bookName": book.name,
-        "done": total,
-        "total": total,
+        "done": collected.len(),
+        "total": collected.len(),
         "stage": "writing",
+        "downloadedCount": downloaded_chapters,
         "failedChapters": failed_chapters,
         "chapterTitle": "正在写入导出文件…",
     }));
@@ -827,6 +1466,9 @@ async fn export_one(
         path: out_path.to_string_lossy().to_string(),
         chapter_count,
         failed_chapters,
+        downloaded_chapters,
+        cached_chapters,
+        skipped_uncached,
     })
 }
 
@@ -883,6 +1525,7 @@ async fn resolve_chapters(
     state: &AppState,
     user_ns: &str,
     book: &Book,
+    auto_download_missing: bool,
     cancel: &CancelSignal,
 ) -> Result<(Vec<BookChapter>, Fetcher), AppError> {
     let repaired_book_url = repair_encoded_url(&book.book_url);
@@ -902,6 +1545,30 @@ async fn resolve_chapters(
             .get_chapter_list(user_ns, &repaired_book_url)
             .await?;
         return Ok((chapters, Fetcher::LocalEpub));
+    }
+
+    // 纯缓存模式优先从本地缓存清单解析目录：即使离线或原书源已删除，也能直接导出本地已缓存章节。
+    if !auto_download_missing {
+        if let Ok(Some(manifest)) = state
+            .book_service
+            .load_cache_manifest(user_ns, &book.book_url)
+            .await
+        {
+            if !manifest.chapters.is_empty() {
+                let chapters: Vec<BookChapter> = manifest
+                    .chapters
+                    .into_iter()
+                    .map(|entry| BookChapter {
+                        title: entry.title,
+                        url: entry.url,
+                        index: entry.index,
+                        is_volume: entry.is_volume,
+                        ..Default::default()
+                    })
+                    .collect();
+                return Ok((chapters, Fetcher::OnlineCacheOnly));
+            }
+        }
     }
 
     // 与阅读页 `book.rs::get_chapter_list_core` 统一书源与目录地址解析口径：
@@ -946,7 +1613,10 @@ async fn resolve_chapters(
         .book_service
         .get_chapter_list_cancellable(user_ns, &source, &toc_url, Some(cancel))
         .await?;
-    Ok((chapters, Fetcher::Online(source)))
+    if !auto_download_missing {
+        return Ok((chapters, Fetcher::OnlineCacheOnly));
+    }
+    Ok((chapters, Fetcher::Online(Arc::new(source))))
 }
 
 /// Parse 1-based chapter expressions such as `1-20,25,30-35`.
@@ -1032,17 +1702,91 @@ mod tests {
         .expect("legacy payload should deserialize");
         assert!(legacy.folder.is_none());
         assert!(legacy.task_id.is_none());
+        assert!(legacy.auto_download_missing);
 
         let modern: ExportBooksRequest = serde_json::from_value(json!({
             "books": [],
             "format": "epub",
             "chapterRanges": { "u1": "1-10" },
             "folder": "C:/exports",
-            "taskId": "export-123"
+            "taskId": "export-123",
+            "autoDownloadMissing": false
         }))
         .expect("modern payload should deserialize");
         assert_eq!(modern.folder.as_deref(), Some("C:/exports"));
         assert_eq!(modern.task_id.as_deref(), Some("export-123"));
+        assert!(!modern.auto_download_missing);
+    }
+
+    #[test]
+    fn partitions_chapters_into_volume_cached_and_missing() {
+        let chapters = vec![
+            BookChapter {
+                title: "第一卷".to_string(),
+                url: "vol-1".to_string(),
+                index: 0,
+                is_volume: true,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第1章".to_string(),
+                url: "https://example.com/1".to_string(),
+                index: 1,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第2章".to_string(),
+                url: "https://example.com/2".to_string(),
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        let cached: HashSet<String> = ["https://example.com/1".to_string()].into_iter().collect();
+        let part = partition_chapter_indices(&chapters, &cached);
+        assert_eq!(part.volume_indices, vec![0]);
+        assert_eq!(part.cached_indices, vec![1]);
+        assert_eq!(part.missing_indices, vec![2]);
+    }
+
+    #[test]
+    fn groups_duplicate_missing_urls_preserving_order_and_all_indices() {
+        let chapters = vec![
+            BookChapter {
+                title: "第1章".to_string(),
+                url: "https://example.com/1".to_string(),
+                index: 0,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第2章".to_string(),
+                url: "https://example.com/2".to_string(),
+                index: 1,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第1章（重复链接）".to_string(),
+                url: "https://example.com/1".to_string(),
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        let groups = group_indices_by_url(&chapters, &[0, 1, 2]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].url, "https://example.com/1");
+        assert_eq!(groups[0].indices, vec![0, 2]);
+        assert_eq!(groups[1].url, "https://example.com/2");
+        assert_eq!(groups[1].indices, vec![1]);
+    }
+
+    #[test]
+    fn retry_policy_retries_partial_failures_and_small_batches_only() {
+        assert!(!should_retry_failed_chapters(0, 100));
+        assert!(!should_retry_failed_chapters(0, 0));
+        assert!(should_retry_failed_chapters(5, 100));
+        assert!(should_retry_failed_chapters(10, 10));
+        assert!(should_retry_failed_chapters(30, 30));
+        assert!(!should_retry_failed_chapters(31, 31));
+        assert!(!should_retry_failed_chapters(500, 500));
     }
 
     #[test]

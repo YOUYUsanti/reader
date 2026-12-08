@@ -3475,6 +3475,23 @@ impl BookService {
         self.cache.exists(user_ns, &book_key, chapter_url).await
     }
 
+    /// 仅读取本地已缓存的章节正文（不发网络请求）。
+    pub async fn get_cached_content(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        chapter_url: &str,
+    ) -> Result<Option<String>, AppError> {
+        let book_key = md5_hex(book_url);
+        let cached = self
+            .cache
+            .get(user_ns, &book_key, chapter_url)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .filter(|hit| !hit.trim().is_empty());
+        Ok(cached)
+    }
+
     /// 删除**单章**正文缓存, 其余章节不受影响。
     ///
     /// 阅读页的"刷新本章"依赖它: 缓存命中即返回之后, 想让这一章重新抓取就只能
