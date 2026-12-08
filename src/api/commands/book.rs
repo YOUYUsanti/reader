@@ -5549,6 +5549,8 @@ mod tests {
         should_reset_chapter_cache_for_source_switch,
         take_available_source_cached_matches,
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
+        available_source_matches_target,
+        prepare_available_search_sources,
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
         SEARCH_CANCEL_REQUEST_TTL,
         is_volume_placeholder_url,
@@ -5568,6 +5570,7 @@ mod tests {
         CANCELLED_ERR,
     };
     use crate::error::error::AppError;
+    use crate::model::book_source::BookSource;
     use crate::model::book_chapter::BookChapter;
     use crate::model::{book::Book, search::SearchBook};
     use futures::StreamExt;
