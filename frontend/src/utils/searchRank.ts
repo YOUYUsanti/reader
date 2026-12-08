@@ -1,4 +1,5 @@
 import type { SearchBook } from '../types'
+import { simplified } from './chinese.js'
 
 /**
  * Legado-style relevance ranking for multi-source search results.
@@ -171,10 +172,16 @@ export function normalizeSourceSwitchAuthor(value?: string): string {
   return normalizeSearchAuthor((value || '').replace(/\s+/g, ''))
 }
 
-/** Legado's default source switch matches the complete, whitespace-normalized title. */
+/** Normalize title for source-switch matching (t2s + whitespace-stripped + lowercase). */
+export function normalizeSourceSwitchTitle(value?: string): string {
+  const text = (value || '').replace(/\s+/g, '').toLocaleLowerCase()
+  return text ? simplified(text) : ''
+}
+
+/** Legado's default source switch matches the complete, whitespace-normalized title (t2s tolerant). */
 export function matchesSourceSwitchTitle(currentTitle: string, candidateTitle: string): boolean {
-  const current = currentTitle.replace(/\s+/g, '')
-  return current.length > 0 && current === candidateTitle.replace(/\s+/g, '')
+  const current = normalizeSourceSwitchTitle(currentTitle)
+  return current.length > 0 && current === normalizeSourceSwitchTitle(candidateTitle)
 }
 
 function normalizeSearchText(value: string): string {

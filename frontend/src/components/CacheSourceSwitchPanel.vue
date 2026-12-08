@@ -47,7 +47,7 @@
     <div class="csp-body">
       <div v-if="searching && !preparedResults.length" class="csp-status">
         <span class="csp-spinner"></span>
-        <span>正在搜索其他可用书源…</span>
+        <span>{{ scanProgressText || '正在搜索其他可用书源…' }}</span>
       </div>
       <div v-else-if="!preparedResults.length && !searching" class="csp-empty">
         暂未找到其他可用书源，可点击右上角「刷新」重搜。
@@ -82,7 +82,7 @@
 
       <div v-if="searching && preparedResults.length" class="csp-inline-loading">
         <span class="csp-spinner small"></span>
-        <span>继续探测更多书源…（已找到 {{ preparedResults.length }} 个）</span>
+        <span>{{ scanProgressInlineText }}</span>
       </div>
 
       <div v-if="hasMoreSources && !searching" class="csp-more-wrap">
@@ -136,8 +136,13 @@ import {
   matchesSourceSwitchTitle,
   mergeSourceCandidates,
   normalizeSourceSwitchAuthor,
+  normalizeSourceSwitchTitle,
   sourceCandidateKey,
 } from '../utils/searchRank'
+import {
+  parseSourceSwitchMessage,
+  type SourceSwitchProgress,
+} from '../utils/sourceSwitchStream'
 import {
   formatProbeBadge,
   MAX_SMART_PROBE_CANDIDATES,
@@ -189,16 +194,29 @@ const probing = ref(false)
 const probeDoneCount = ref(0)
 const probeTotalCount = ref(0)
 const probeRecords = ref<Map<string, SmartProbeRecord>>(new Map())
+const scanProgress = ref<SourceSwitchProgress | null>(null)
 let probeAbort: AbortController | null = null
 let probeSeq = 0
 let sse: SseLike | null = null
 
+const scanProgressText = computed(() => {
+  if (!scanProgress.value || scanProgress.value.total <= 0) return ''
+  const { scanned, total, failed } = scanProgress.value
+  return failed > 0
+    ? `正在搜索其他可用书源…（已扫描 ${scanned}/${total}，跳过/失败 ${failed}）`
+    : `正在搜索其他可用书源…（已扫描 ${scanned}/${total}）`
+})
+
+const scanProgressInlineText = computed(() => {
+  if (!scanProgress.value || scanProgress.value.total <= 0) {
+    return `继续探测更多书源…（已找到 ${preparedResults.value.length} 个）`
+  }
+  const { scanned, total } = scanProgress.value
+  return `继续探测更多书源…（已找到 ${preparedResults.value.length} 个 · 已扫描 ${scanned}/${total}）`
+})
+
 function sourceKey(origin?: string) {
   return (origin || '').trim().replace(/\/+$/, '')
-}
-
-function normalizeText(value?: string) {
-  return (value || '').trim().toLowerCase()
 }
 
 const enabledSourceOrigins = computed<Set<string> | null>(() => {
@@ -223,7 +241,7 @@ function sourceNameByOrigin(origin: string) {
 }
 
 const preparedResults = computed(() => {
-  const currentName = normalizeText(props.book.name)
+  const currentName = normalizeSourceSwitchTitle(props.book.name)
   const currentAuthor = normalizeSourceSwitchAuthor(props.book.author)
   const currentOriginKey = sourceKey(props.book.origin)
 
@@ -238,7 +256,7 @@ const preparedResults = computed(() => {
       return matchesSourceSwitchTitle(item.name, props.book.name)
     })
     .map((book) => {
-      const sameName = normalizeText(book.name) === currentName
+      const sameName = normalizeSourceSwitchTitle(book.name) === currentName
       const sameAuthor = !!currentAuthor && normalizeSourceSwitchAuthor(book.author) === currentAuthor
       const score = (sameName ? 3 : 0) + (sameAuthor ? 3 : 0) + (book.lastChapter ? 1 : 0)
       return { book, sameName, sameAuthor, score }
@@ -347,17 +365,20 @@ function openStream(mode: 'initial' | 'more', refresh = false) {
   sse = stream
 
   stream.onmessage = (event) => {
-    const payload = event.data as { books?: SearchBook[]; lastIndex?: number; hasMore?: boolean } | SearchBook[]
-    if (Array.isArray(payload)) {
-      mergeCandidates(payload)
+    if (sse !== stream) return
+    const parsed = parseSourceSwitchMessage(event.data)
+    if (parsed.kind === 'progress') {
+      if (parsed.progress) scanProgress.value = parsed.progress
+      if (typeof parsed.lastIndex === 'number') lastIndex.value = parsed.lastIndex
       return
     }
-    if (payload.books?.length) mergeCandidates(payload.books)
-    if (typeof payload.lastIndex === 'number') lastIndex.value = payload.lastIndex
-    if (typeof payload.hasMore === 'boolean') hasMoreSources.value = payload.hasMore
+    if (parsed.books.length) mergeCandidates(parsed.books)
+    if (typeof parsed.lastIndex === 'number') lastIndex.value = parsed.lastIndex
+    if (typeof parsed.hasMore === 'boolean') hasMoreSources.value = parsed.hasMore
   }
 
   stream.addEventListener('end', (event) => {
+    if (sse !== stream) return
     const payload = event.data as { lastIndex?: number; hasMore?: boolean; hasErrors?: boolean } | undefined
     if (typeof payload?.lastIndex === 'number') lastIndex.value = payload.lastIndex
     if (typeof payload?.hasMore === 'boolean') hasMoreSources.value = payload.hasMore
@@ -374,6 +395,7 @@ function openStream(mode: 'initial' | 'more', refresh = false) {
   })
 
   stream.onerror = () => {
+    if (sse !== stream) return
     searching.value = false
     loadingMore.value = false
     closeStream()
@@ -464,6 +486,7 @@ function startSearch(refresh = false) {
   probeTotalCount.value = 0
   searching.value = true
   loadingMore.value = false
+  scanProgress.value = null
   results.value = []
   lastIndex.value = -1
   hasMoreSources.value = false

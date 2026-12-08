@@ -1152,7 +1152,14 @@ pub async fn test_book_sources(
         }
 
         let changed = if mark_invalid {
-            set_invalid_book_source_group(&mut source, !availability.valid)
+            let group_changed = set_invalid_book_source_group(&mut source, !availability.valid);
+            let enabled_changed = if !availability.valid && source.enabled != Some(false) {
+                source.enabled = Some(false);
+                true
+            } else {
+                false
+            };
+            group_changed || enabled_changed
         } else {
             false
         };
@@ -1296,14 +1303,31 @@ async fn test_sources_in_parallel(
         // select! 包裹, 取消时 future 被 drop → 连接真断, 而不是等 30s 超时。
         let cancel = cancel_flag.clone();
         tasks.spawn(async move {
-            let availability = book_service
-                .test_book_source_availability_cancellable(
+            let availability = match tokio::time::timeout(
+                Duration::from_secs(20),
+                book_service.test_book_source_availability_cancellable(
                     &user_ns,
                     &source,
                     keyword.as_deref(),
                     Some(&cancel),
-                )
-                .await;
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => crate::service::book_service::BookSourceAvailability {
+                    book_source_url: source.book_source_url.clone(),
+                    book_source_name: source.book_source_name.clone(),
+                    valid: false,
+                    search_ok: false,
+                    explore_ok: false,
+                    keyword: keyword.unwrap_or_default(),
+                    explore_url: None,
+                    search_error: Some("测源超时 (>20s)".to_string()),
+                    explore_error: None,
+                    cancelled: cancel.load(Ordering::Relaxed),
+                },
+            };
             (source, availability)
         });
     };

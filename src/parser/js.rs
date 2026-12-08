@@ -82,6 +82,45 @@ const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 // Signature helpers can nest JS and Rust crypto calls beyond QuickJS's 256 KiB
 // default. Keep the limit below the native worker thread's stack allocation.
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
+const BOOK_SOURCE_JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const BOOK_SOURCE_JS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+thread_local! {
+    static JS_EXEC_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct JsDeadlineGuard(Option<std::time::Instant>);
+
+impl JsDeadlineGuard {
+    fn enter(timeout: std::time::Duration) -> Self {
+        let prev = JS_EXEC_DEADLINE.with(|cell| {
+            let old = cell.get();
+            // 仅在最外层设定截止时间；嵌套 eval 继承外层更早的截止时间。
+            if old.is_none() {
+                cell.set(Some(std::time::Instant::now() + timeout));
+            }
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for JsDeadlineGuard {
+    fn drop(&mut self) {
+        JS_EXEC_DEADLINE.with(|cell| cell.set(self.0));
+    }
+}
+
+fn configure_book_source_runtime(runtime: &Runtime) {
+    runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+    runtime.set_memory_limit(BOOK_SOURCE_JS_MEMORY_LIMIT);
+    runtime.set_interrupt_handler(Some(Box::new(|| {
+        JS_EXEC_DEADLINE.with(|cell| {
+            cell.get()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        })
+    })));
+}
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 /// blocking client 只能在无 tokio runtime 的线程上构建/使用, 所有访问都走 `run_blocking_http`。
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
@@ -2724,11 +2763,13 @@ fn with_reusable_context<T>(
     JS_EVAL_DEPTH.with(|depth| depth.set(depth.get() + 1));
     let _guard = EvalDepthGuard;
 
+    let _deadline_guard = JsDeadlineGuard::enter(BOOK_SOURCE_JS_TIMEOUT);
+
     // 嵌套调用无法借用外层正在使用的 Context, 退化为一次性上下文(仍需加载 jsLib,
     // 否则嵌套脚本里的 jsLib 函数不可用)。
     if nested {
         let runtime = Runtime::new()?;
-        runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+        configure_book_source_runtime(&runtime);
         let context = Context::full(&runtime)?;
         return context.with(|ctx| f(ctx, true));
     }
@@ -2745,7 +2786,7 @@ fn with_reusable_context<T>(
         Some(context) => (context, false),
         None => {
             let runtime = Runtime::new()?;
-            runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+            configure_book_source_runtime(&runtime);
             let context = Context::full(&runtime)?;
             JS_CONTEXT.with(|cell| {
                 *cell.borrow_mut() = Some(CachedJsContext {
@@ -5027,7 +5068,7 @@ fn t2s_map() -> &'static HashMap<char, char> {
 }
 
 /// legado `java.t2s(s)`: 繁体转简体。
-fn java_t2s(input: &str) -> String {
+pub(crate) fn java_t2s(input: &str) -> String {
     let map = t2s_map();
     input.chars().map(|c| *map.get(&c).unwrap_or(&c)).collect()
 }

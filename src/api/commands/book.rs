@@ -34,6 +34,8 @@ const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 16;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const DELETE_LOCAL_FILE_CONCURRENCY: usize = 8;
 const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 换源扫描单源超时（略紧凑于普通搜索，避免单个慢站拖死整个换源面板）。
+const AVAILABLE_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// 跨多个并行搜索标签共享的全局并发上限，防止 4~6 个标签同时跑满 24 并发导致资源耗尽。
 const GLOBAL_SEARCH_MAX_CONCURRENCY: usize = 40;
 /// 单个书源站点同时允许的最大搜索并发数，防止多标签同时打爆同一书源触发 429/风控。
@@ -4436,9 +4438,7 @@ pub async fn get_available_book_source_sse(
     // The detail view already loads the current source's catalog. Searching
     // that same source again competes with the catalog for its rate limit and
     // can push later book opens behind stale work.
-    sources.retain(|source| {
-        source_identity_url(&source.book_source_url) != source_identity_url(&book.origin)
-    });
+    sources = prepare_available_search_sources(sources, &book.origin);
 
     if !refresh && last_index_start < 0 {
         if let Some(ref url) = book_url {
@@ -4507,9 +4507,22 @@ pub async fn get_available_book_source_sse(
             .min(AVAILABLE_SOURCE_SSE_SCAN_SOFT_LIMIT);
         let mut all_results: Vec<SearchBook> = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
+        let mut completed = std::collections::BTreeSet::<i32>::new();
+        let mut scanned_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut last_progress_at = std::time::Instant::now();
         let mut tasks = JoinSet::new();
         let mut cancelled = false;
         let mut search_failed = false;
+
+        let _ = on_event.send(serde_json::json!({
+            "event": "progress",
+            "scanned": 0usize,
+            "total": sources.len(),
+            "matched": 0usize,
+            "failed": 0usize,
+            "lastIndex": last_idx,
+        }));
 
         while next_index < sources.len() || !tasks.is_empty() {
             if cancel_guard.is_cancelled() {
@@ -4527,10 +4540,22 @@ pub async fn get_available_book_source_sse(
                 let target_name = book.name.clone();
                 let target_author = book.author.clone();
                 let user_ns_value = user_ns;
+                let cancel_flag = cancel_guard.flag();
+                let source_sem = acquire_per_source_semaphore(&source.book_source_url);
                 tasks.spawn(async move {
-                    let res = svc
-                        .search_book(&user_ns_value, &source, &target_name, 1)
-                        .await;
+                    // 先过全局限流再过单源限流，排队耗时不计入单源 20s 超时。
+                    let _global_permit = GLOBAL_SEARCH_SEMAPHORE.clone().acquire_owned().await.ok();
+                    let _source_permit = source_sem.acquire_owned().await.ok();
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return (source_index as i32, Ok(Vec::new()), target_name, target_author);
+                    }
+                    let res = search_source_timeout_result(
+                        tokio::time::timeout(
+                            AVAILABLE_SOURCE_TIMEOUT,
+                            svc.search_book(&user_ns_value, &source, &target_name, 1),
+                        )
+                        .await,
+                    );
                     (source_index as i32, res, target_name, target_author)
                 });
                 next_index += 1;
@@ -4545,7 +4570,9 @@ pub async fn get_available_book_source_sse(
             };
             match next {
                 Some(Ok((source_index, search_result, target_name, target_author))) => {
-                    last_idx = last_idx.max(source_index);
+                    scanned_count += 1;
+                    completed.insert(source_index);
+                    last_idx = contiguous_search_cursor(last_idx, &completed, sources.len() as i32);
                     match search_result {
                         Ok(list) => {
                             let matches = take_available_source_sse_matches(
@@ -4573,6 +4600,7 @@ pub async fn get_available_book_source_sse(
                         }
                         Err(err) => {
                             search_failed = true;
+                            failed_count += 1;
                             tracing::debug!(
                                 "getAvailableBookSourceSSE search failed at source index {}: {:?}",
                                 source_index,
@@ -4580,16 +4608,31 @@ pub async fn get_available_book_source_sse(
                             );
                         }
                     }
+                    if scanned_count == sources.len()
+                        || scanned_count % 4 == 0
+                        || last_progress_at.elapsed() >= std::time::Duration::from_millis(400)
+                    {
+                        last_progress_at = std::time::Instant::now();
+                        let _ = on_event.send(serde_json::json!({
+                            "event": "progress",
+                            "scanned": scanned_count,
+                            "total": sources.len(),
+                            "matched": all_results.len(),
+                            "failed": failed_count,
+                            "lastIndex": last_idx,
+                        }));
+                    }
                 }
                 Some(Err(err)) => {
                     search_failed = true;
+                    failed_count += 1;
                     tracing::debug!("getAvailableBookSourceSSE task join failed: {:?}", err);
                 }
                 None => break,
             }
         }
-        if !cancelled {
-            last_idx = next_index as i32 - 1;
+        if !cancelled && next_index >= sources.len() && completed.len() == sources.len() {
+            last_idx = sources.len() as i32 - 1;
         }
 
         // 达到后台软上限时，仍可能有尚未扫描的书源；保留“加载更多”，
@@ -4598,9 +4641,9 @@ pub async fn get_available_book_source_sse(
         let final_last_idx = last_idx;
 
         // 完整扫描后保存全部候选。仅排除当前书籍地址，聚合源内的其他地址保留。
-        // 被取消时同样不写: 这份结果是半截的, 写进去会把「还没扫到的源」当成
-        // 「搜不到这本书」固化下来 (与 `has_more` 同理)。
-        if last_index_start < 0 && !has_more && !cancelled && !search_failed {
+        // 即使个别源超时或报错，只要整轮未被取消、且已经扫完并拿到了有效候选，也允许落盘；
+        // 避免几个死源导致永远冷启动重搜。
+        if last_index_start < 0 && !has_more && !cancelled && (!search_failed || !all_results.is_empty()) {
             let cache_list: Vec<SearchBook> = all_results
                 .iter()
                 .filter(|candidate| !is_current_source_candidate(candidate, &book))
@@ -5388,8 +5431,60 @@ fn available_source_matches_target(
     normalize_available_book_name(&book.name) == normalize_available_book_name(target_name)
 }
 
+fn is_source_deprioritized_for_switch(source: &BookSource) -> bool {
+    let group = source.book_source_group.as_deref().unwrap_or("");
+    let name = source.book_source_name.as_str();
+    let has_bad_tag = ["失效", "暂不可用", "人机验证", "搜索暂不可用", "梯子", "魔法"]
+        .iter()
+        .any(|tag| group.contains(tag) || name.contains(tag));
+    let uses_webview = source
+        .search_url
+        .as_deref()
+        .is_some_and(|u| u.contains("webView") || u.contains("webview"));
+    has_bad_tag || uses_webview
+}
+
+fn prepare_available_search_sources(sources: Vec<BookSource>, current_origin: &str) -> Vec<BookSource> {
+    let current_id = source_identity_url(current_origin);
+    let mut filtered: Vec<BookSource> = sources
+        .into_iter()
+        .filter(|source| {
+            source_identity_url(&source.book_source_url) != current_id
+                && source.book_source_type.unwrap_or(0) == 0
+                && source
+                    .search_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+        })
+        .collect();
+
+    // 让稳定快源与高权重热源优先占据首批槽位；标记受限/需 WebView 的源后置，
+    // 避免一开换源就被 14 个空源或 37 个 WebView 源堵死前排。
+    filtered.sort_by(|a, b| {
+        let a_dep = is_source_deprioritized_for_switch(a);
+        let b_dep = is_source_deprioritized_for_switch(b);
+        a_dep
+            .cmp(&b_dep)
+            .then_with(|| b.weight.unwrap_or(0).cmp(&a.weight.unwrap_or(0)))
+            .then_with(|| {
+                let a_rt = a.respond_time.unwrap_or(180_000);
+                let b_rt = b.respond_time.unwrap_or(180_000);
+                let a_norm = if a_rt <= 0 { 180_000 } else { a_rt };
+                let b_norm = if b_rt <= 0 { 180_000 } else { b_rt };
+                a_norm.cmp(&b_norm)
+            })
+            .then_with(|| a.custom_order.unwrap_or(0).cmp(&b.custom_order.unwrap_or(0)))
+            .then_with(|| a.book_source_name.cmp(&b.book_source_name))
+    });
+    filtered
+}
+
 fn normalize_available_book_name(value: &str) -> String {
-    value.chars().filter(|ch| !ch.is_whitespace()).collect()
+    crate::parser::js::java_t2s(value)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
 }
 
 fn take_available_source_cached_matches(
@@ -6286,6 +6381,63 @@ mod tests {
         assert_eq!(matches[2].origin, "source-3");
         assert_eq!(matches[4].origin, "source-5");
         assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn available_book_source_matches_traditional_and_simplified_titles() {
+        let book = SearchBook {
+            name: "屍禍 一六四四".to_string(),
+            origin: "https://tw.example".to_string(),
+            book_url: "b1".to_string(),
+            ..SearchBook::default()
+        };
+        assert!(available_source_matches_target(&book, "尸祸一六四四", "稚嫩小菠萝"));
+    }
+
+    #[test]
+    fn prepare_available_search_sources_filters_nontext_empty_and_prioritizes_fast_hot_sources() {
+        let s_current = BookSource {
+            book_source_url: "https://current.example".to_string(),
+            book_source_name: "Current".to_string(),
+            search_url: Some("https://current.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let s_comic = BookSource {
+            book_source_url: "https://comic.example".to_string(),
+            book_source_name: "Comic".to_string(),
+            book_source_type: Some(2),
+            search_url: Some("https://comic.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let s_empty = BookSource {
+            book_source_url: "https://empty.example".to_string(),
+            book_source_name: "Empty".to_string(),
+            search_url: Some("   ".to_string()),
+            ..BookSource::default()
+        };
+        let s_slow_bad = BookSource {
+            book_source_url: "https://bad.example".to_string(),
+            book_source_name: "Bad".to_string(),
+            book_source_group: Some("人机验证".to_string()),
+            weight: Some(999),
+            search_url: Some("https://bad.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let s_hot = BookSource {
+            book_source_url: "https://hot.example".to_string(),
+            book_source_name: "Hot".to_string(),
+            weight: Some(100),
+            respond_time: Some(500),
+            search_url: Some("https://hot.example/s?q={{key}}".to_string()),
+            ..BookSource::default()
+        };
+        let prepared = prepare_available_search_sources(
+            vec![s_current, s_comic, s_empty, s_slow_bad, s_hot],
+            "https://current.example/",
+        );
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].book_source_url, "https://hot.example");
+        assert_eq!(prepared[1].book_source_url, "https://bad.example");
     }
 
     /// 空串/纯空白的 `tocUrl` 必须按"没有提供"处理。

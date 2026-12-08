@@ -206,3 +206,11 @@ describe('mergeSourceCandidates', () => {
     ])).toEqual([one, two])
   })
 })
+
+describe('matchesSourceSwitchTitle', () => {
+  it('matches simplified and traditional variants with whitespace normalization', () => {
+    expect(matchesSourceSwitchTitle('尸祸一六四四', '屍禍 一六四四')).toBe(true)
+    expect(matchesSourceSwitchTitle('尸祸一六四四', '尸祸一六四四')).toBe(true)
+    expect(matchesSourceSwitchTitle('尸祸一六四四', '尸祸一六四四外传')).toBe(false)
+  })
+})
