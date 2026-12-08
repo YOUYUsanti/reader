@@ -6673,7 +6673,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(wrong_cancel.data["cancelled"], serde_json::json!(false));
+        assert_eq!(
+            wrong_cancel.data.as_ref().unwrap()["cancelled"],
+            serde_json::json!(false)
+        );
         assert!(!flag.load(Ordering::Acquire));
 
         // 模拟旧任务在收到取消后做收尾落盘再 Drop 释放屏障
