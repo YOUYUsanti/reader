@@ -803,7 +803,7 @@ async fn download_online_chapters_batch(
                         source_clone.as_ref(),
                         &ch_url,
                         Some(&chapter_cancel),
-                        worker_commit_lock.as_deref(),
+                        worker_commit_lock.as_ref(),
                     ),
                 )
                 .await
@@ -1063,7 +1063,6 @@ async fn export_one(
             let missing_total = partition.missing_indices.len();
             let missing_groups = group_indices_by_url(&chapters, &partition.missing_indices);
             let mut all_succeeded_urls: Vec<String> = Vec::new();
-            let mut final_failed_groups: Vec<(UniqueChapterGroup, String)> = Vec::new();
 
             if !missing_groups.is_empty() {
                 let book_cache_guard = CacheCancellationGuard::register(&book.book_url)?;
@@ -1116,7 +1115,7 @@ async fn export_one(
                 };
                 all_succeeded_urls.extend(pass1.succeeded_urls);
                 downloaded_chapters += pass1.downloaded_chapters;
-                final_failed_groups = pass1.failed_groups;
+                let mut final_failed_groups = pass1.failed_groups;
                 let mut circuit_stop_reason = pass1.circuit_stop_reason;
 
                 // 2b. 仅在未触发智能熔断且首轮存在部分成功或小批量时做一次补漏重试。

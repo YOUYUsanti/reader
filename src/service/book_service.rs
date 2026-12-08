@@ -2951,7 +2951,7 @@ impl BookService {
         source: &BookSource,
         chapter_url: &str,
         cancel: Option<&CancelSignal>,
-        commit_lock: Option<&tokio::sync::Mutex<()>>,
+        commit_lock: Option<&Arc<tokio::sync::Mutex<()>>>,
     ) -> Result<String, AppError> {
         self.get_content_inner(
             user_ns,

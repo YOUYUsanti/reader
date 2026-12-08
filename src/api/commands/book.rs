@@ -6756,11 +6756,6 @@ mod tests {
     /// 探针 P3/P4（404 软暂停）：零星 404 不熔断，连续 10 章 404/410 触发单书软暂停提示换源/刷新目录。
     #[tokio::test]
     async fn cache_breaker_soft_pauses_on_ten_consecutive_404_and_allows_scattered_404() {
-        let mut urls_scattered: Vec<String> = (0..18).map(|i| format!("s404-{i}")).collect();
-        urls_scattered.push("ok-mid".to_string());
-        for i in 18..25 {
-            urls_scattered.push(format!("s404-{i}"));
-        }
         // 9 consecutive 404 -> 1 Ok -> 7 consecutive 404 should complete without opening breaker
         let urls_mixed = (0..9)
             .map(|i| format!("bad-{i}"))
