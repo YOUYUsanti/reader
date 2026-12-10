@@ -56,7 +56,10 @@ export function getCacheOverview() {
   return get<CacheBookOverview[]>('/getCacheOverview').then((r) => r.data)
 }
 
-/** 读取单本书的缓存清单。 */
-export function getCacheManifest(bookUrl: string) {
-  return post<CacheManifest | null>('/getCacheManifest', { bookUrl }).then((r) => r.data)
+/** 读取单本书的缓存清单。传 refresh=true 时强制联网同步全量分页目录并重建清单。 */
+export function getCacheManifest(bookUrl: string, refresh = false) {
+  return post<CacheManifest | null>('/getCacheManifest', {
+    bookUrl,
+    ...(refresh ? { refresh: true } : {}),
+  }).then((r) => r.data)
 }

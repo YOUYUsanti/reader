@@ -602,28 +602,51 @@ impl RuleEngine {
             }
             None => (selector_rule.to_string(), None),
         };
-        let mut values = if selector_rule.trim().is_empty() {
+        if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
+            if selector_rule.trim().is_empty() {
+                return match eval_js(&script, content, base_url) {
+                    Ok(out) => {
+                        if list {
+                            unpack_js_list_output(&out)
+                        } else {
+                            vec![out]
+                        }
+                    }
+                    Err(_) => {
+                        if list {
+                            Vec::new()
+                        } else {
+                            vec![content.to_string()]
+                        }
+                    }
+                };
+            }
+            if list {
+                let values = engine.extract_content_list(&selector_rule, content);
+                let mut bindings = HashMap::new();
+                bindings.insert(
+                    "result".to_string(),
+                    Value::Array(values.into_iter().map(Value::String).collect()),
+                );
+                return match eval_js_with_bindings(&script, content, base_url, &bindings) {
+                    Ok(out) => unpack_js_list_output(&out),
+                    Err(_) => Vec::new(),
+                };
+            }
+            let value = engine.extract_content(&selector_rule, content);
+            let mut bindings = HashMap::new();
+            bindings.insert("result".to_string(), Value::String(value.clone()));
+            let out = eval_js_with_bindings(&script, content, base_url, &bindings)
+                .unwrap_or(value);
+            return vec![out];
+        }
+        if selector_rule.trim().is_empty() {
             vec![content.to_string()]
         } else if list {
             engine.extract_content_list(&selector_rule, content)
         } else {
             vec![engine.extract_content(&selector_rule, content)]
-        };
-        if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
-            values = values
-                .iter()
-                .map(|value| eval_js(&script, value, base_url).unwrap_or_else(|_| value.clone()))
-                .collect();
-            // legado: 最终结果是 String 时按行拆成列表(仅 list 模式;
-            // 元素选择器返回的是 List, 不触发拆分)。保留空项以对齐 split 语义。
-            if list {
-                values = values
-                    .iter()
-                    .flat_map(|value| value.split('\n').map(str::to_string))
-                    .collect();
-            }
         }
-        values
     }
 
     /// 用一条规则取元素快照, 供 JS 的 `java.getElement` / `java.getElements` 使用。
@@ -800,33 +823,43 @@ impl RuleEngine {
 
     /// `extract_content` 的多值版本: 取所有匹配, 而不是只取第一个或用换行拼接。
     fn extract_content_list(&self, content_rule: &str, content_body: &str) -> Vec<String> {
-        match self.detect_mode(content_rule, content_body) {
+        if matches!(self.detect_mode(content_rule, content_body), ParseMode::Regex) {
+            let raw = self.strip_mode_prefix(content_rule);
+            let (pattern, replace) = split_regex_rule(raw);
+            let matched = regex_extract_all(content_body, pattern);
+            return match replace {
+                Some(part) => matched
+                    .into_iter()
+                    .map(|value| apply_legado_regex(&value, part))
+                    .collect(),
+                None => matched,
+            };
+        }
+        let (base_rule, replace_part) = split_legado_regex(content_rule);
+        let values: Vec<String> = match self.detect_mode(&base_rule, content_body) {
             ParseMode::JsonPath => serde_json::from_str::<Value>(content_body)
                 .ok()
                 .map(|value| {
-                    jsonpath::jsonpath_query(&value, self.strip_mode_prefix(content_rule))
+                    jsonpath::jsonpath_query(&value, self.strip_mode_prefix(&base_rule))
                         .iter()
                         .filter_map(jsonpath::value_to_string)
                         .collect()
                 })
                 .unwrap_or_default(),
-            ParseMode::XPath => html::select_xpath(content_body, self.strip_mode_prefix(content_rule)),
-            ParseMode::Regex => {
-                let raw = self.strip_mode_prefix(content_rule);
-                let (pattern, replace) = split_regex_rule(raw);
-                let matched = regex_extract_all(content_body, pattern);
-                match replace {
-                    Some(part) => matched
-                        .into_iter()
-                        .map(|value| apply_legado_regex(&value, part))
-                        .collect(),
-                    None => matched,
-                }
+            ParseMode::XPath => {
+                html::select_xpath(content_body, self.strip_mode_prefix(&base_rule))
             }
             _ => {
                 let doc = html::parse_document(content_body);
-                html::select_text_list(&doc, self.strip_mode_prefix(content_rule))
+                html::select_text_list(&doc, self.strip_mode_prefix(&base_rule))
             }
+        };
+        match replace_part {
+            Some(reg) => values
+                .into_iter()
+                .map(|value| apply_legado_regex(&value, reg))
+                .collect(),
+            None => values,
         }
     }
 
@@ -1728,6 +1761,25 @@ fn chapters_from_elements(
     (out, next_urls)
 }
 
+fn unpack_js_list_output(out: &str) -> Vec<String> {
+    let trimmed = out.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(items) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            return items
+                .into_iter()
+                .filter_map(|v| match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    other => Some(other.to_string()),
+                })
+                .collect();
+        }
+    }
+    out.split('\n').map(str::to_string).collect()
+}
+
 /// 求值目录分页规则 `nextTocUrl`（`option:not([selected])@value` 这类 CSS、
 /// `@js:` 脚本、或 `||` 组合），返回绝对地址。
 ///
@@ -1741,20 +1793,29 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
         return Vec::new();
     }
     let engine = RuleEngine;
-    let values = match engine.detect_mode(rule_str, body) {
-        // 脚本分页规则按 legado 语义取全部结果
-        ParseMode::Js | ParseMode::Regex | ParseMode::JsonPath => {
-            RuleEngine::eval_rule_on(rule_str, body, base_url, true)
-        }
-        _ => {
-            let doc = html::parse_document(body);
-            html::select_text_list(&doc, engine.strip_mode_prefix(rule_str))
-        }
+    let mode = engine.detect_mode(rule_str, body);
+    let values = if matches!(mode, ParseMode::Js | ParseMode::Regex | ParseMode::JsonPath)
+        || has_trailing_script_segment(rule_str)
+    {
+        RuleEngine::eval_rule_on(rule_str, body, base_url, true)
+    } else if rule_str.contains("{{") {
+        let resolved = interpolate_common_templates(rule_str, body, base_url, &HashMap::new());
+        resolved.split('\n').map(str::to_string).collect()
+    } else {
+        let doc = html::parse_document(body);
+        html::select_text_list(&doc, engine.strip_mode_prefix(rule_str))
     };
+    let mut seen = std::collections::HashSet::new();
     values
         .into_iter()
-        .filter(|u| !u.trim().is_empty())
-        .map(|u| resolve_url(base_url, u.trim()))
+        .map(|u| u.trim().to_string())
+        .filter(|u| {
+            !u.is_empty()
+                && !u.eq_ignore_ascii_case("null")
+                && !u.eq_ignore_ascii_case("undefined")
+        })
+        .map(|u| resolve_url(base_url, &u))
+        .filter(|u| seen.insert(u.clone()))
         .collect()
 }
 
@@ -1862,15 +1923,22 @@ fn parse_chapter_list_xpath(
         });
     }
 
-    let next_urls = rule
-        .next_toc_url
-        .as_deref()
-        .map(|xpath| xpath_eval_strings(scope, xpath))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
+    let next_urls = match rule.next_toc_url.as_deref().map(str::trim) {
+        Some(r)
+            if !r.is_empty()
+                && (matches!(RuleEngine.detect_mode(r, body), ParseMode::Js)
+                    || has_trailing_script_segment(r)
+                    || r.contains("{{")) =>
+        {
+            toc_next_urls(body, base_url, rule)
+        }
+        Some(xpath) if !xpath.is_empty() => xpath_eval_strings(scope, xpath)
+            .into_iter()
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect(),
+        _ => Vec::new(),
+    };
 
     (out, next_urls)
 }
@@ -2103,16 +2171,23 @@ fn parse_chapter_list_json(
         });
     }
 
-    let next_urls: Vec<String> = rule
-        .next_toc_url
-        .as_ref()
-        .map(|r| jsonpath::jsonpath_query(&scope, r))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
+    let next_urls: Vec<String> = match rule.next_toc_url.as_deref().map(str::trim) {
+        Some(r)
+            if !r.is_empty()
+                && (matches!(RuleEngine.detect_mode(r, body), ParseMode::Js)
+                    || has_trailing_script_segment(r)
+                    || r.contains("{{")) =>
+        {
+            toc_next_urls(body, base_url, rule)
+        }
+        Some(r) if !r.is_empty() => jsonpath::jsonpath_query(&scope, r)
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect(),
+        _ => Vec::new(),
+    };
 
     (out, next_urls)
 }
@@ -5069,6 +5144,182 @@ mod tests {
         // source.getKey() 丢失时这里会变成 "/0.html" 之类的相对地址。
         assert_eq!(out[0].url, "https://c.example.test/0.html", "并发线程必须拿到书源上下文");
         assert_eq!(out[0].title, "第0章");
+    }
+
+    #[test]
+    fn toc_next_urls_supports_css_plus_trailing_js_with_array_and_src() {
+        let html = r#"
+        <html><body>
+          <ul class="book_list2">
+            <li><a href="/0/116/123811.html">第一章</a></li>
+          </ul>
+          <div class="pages">
+            <a class="page-link" href="/0/116/index_1.html">1</a>
+            <a class="page-link">1/9</a>
+            <span class="page-link"><a href="/0/116/index_2.html">下一页</a></span>
+          </div>
+        </body></html>
+        "#;
+        let rule = TocRule {
+            chapter_list: Some(".book_list2 li a".to_string()),
+            chapter_name: Some("text".to_string()),
+            chapter_url: Some("href".to_string()),
+            next_toc_url: Some(
+                r#".page-link@a@href
+@js:
+next = [];
+url = result[0];
+length = result.length;
+p = src.match(/page-link">1\/(\d+)/)||[];
+page = Number(p[1]);
+if(length < page){
+    for(i = 2; i <= page; i++){
+        link = String(url).replace(/_\d+/,`_${i}`);
+        next.push(link)
+    }
+    next;
+}else result"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let source = BookSource {
+            rule_toc: Some(rule),
+            ..Default::default()
+        };
+        let engine = RuleEngine;
+        let (chapters, next_urls) =
+            engine.chapter_list(&source, html, "http://www.miaobige.cc/0/116/", None);
+        assert_eq!(chapters.len(), 1);
+        let expected: Vec<String> = (2..=9)
+            .map(|i| format!("http://www.miaobige.cc/0/116/index_{i}.html"))
+            .collect();
+        assert_eq!(next_urls, expected);
+    }
+
+    #[test]
+    fn toc_next_urls_unpacks_pure_js_array_and_filters_nullish() {
+        let html = r#"<ul class="list"><li><a href="/c/1.html">第一章</a></li></ul>"#;
+        let rule = TocRule {
+            chapter_list: Some(".list li a".to_string()),
+            chapter_name: Some("text".to_string()),
+            chapter_url: Some("href".to_string()),
+            next_toc_url: Some(
+                r#"<js>
+                ["/book/page_2.html", "/book/page_3.html", null, "undefined", ""]
+                </js>"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let source = BookSource {
+            rule_toc: Some(rule),
+            ..Default::default()
+        };
+        let (_, next_urls) =
+            RuleEngine.chapter_list(&source, html, "https://example.com/book/", None);
+        assert_eq!(
+            next_urls,
+            vec![
+                "https://example.com/book/page_2.html",
+                "https://example.com/book/page_3.html",
+            ]
+        );
+    }
+
+    #[test]
+    fn toc_next_urls_supports_css_regex_before_trailing_js() {
+        let html = r#"
+        <div class="list"><a href="/1.html">第一章</a></div>
+        <span class="page-link">1/4</span>
+        "#;
+        let rule = TocRule {
+            chapter_list: Some(".list a".to_string()),
+            chapter_name: Some("text".to_string()),
+            chapter_url: Some("href".to_string()),
+            next_toc_url: Some(
+                r#".page-link.0@text##\d+\/(\d+)##$1
+@js:
+var page = JSON.parse(result);
+var list = [];
+for (var i = 2; i <= page; i++) {
+    list.push("/list_" + i + ".html");
+}
+list;"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let source = BookSource {
+            rule_toc: Some(rule),
+            ..Default::default()
+        };
+        let (_, next_urls) =
+            RuleEngine.chapter_list(&source, html, "https://example.com/", None);
+        assert_eq!(
+            next_urls,
+            vec![
+                "https://example.com/list_2.html",
+                "https://example.com/list_3.html",
+                "https://example.com/list_4.html",
+            ]
+        );
+    }
+
+    #[test]
+    fn toc_next_urls_supports_jsonpath_plus_trailing_js() {
+        let body = r#"{"totalPage": 3, "chapters": [{"name": "第一章", "url": "/1.html"}]}"#;
+        let rule = TocRule {
+            chapter_list: Some("$.chapters[*]".to_string()),
+            chapter_name: Some("$.name".to_string()),
+            chapter_url: Some("$.url".to_string()),
+            next_toc_url: Some(
+                r#"$.totalPage
+@js:
+var n = Number(result[0]);
+var out = [];
+for (var i = 2; i <= n; i++) { out.push("/api/toc?page=" + i); }
+out;"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let source = BookSource {
+            rule_toc: Some(rule),
+            ..Default::default()
+        };
+        let (chapters, next_urls) =
+            RuleEngine.chapter_list(&source, body, "https://example.com/api/toc", None);
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(
+            next_urls,
+            vec![
+                "https://example.com/api/toc?page=2",
+                "https://example.com/api/toc?page=3",
+            ]
+        );
+    }
+
+    #[test]
+    fn toc_next_urls_supports_template_pagination() {
+        let html = r#"
+        <div class="list"><a href="/1.html">第一章</a></div>
+        <a href="/p2.html">下一页</a>
+        "#;
+        let rule = TocRule {
+            chapter_list: Some(".list a".to_string()),
+            chapter_name: Some("text".to_string()),
+            chapter_url: Some("href".to_string()),
+            next_toc_url: Some("{{@@text.下一页@href}}".to_string()),
+            ..Default::default()
+        };
+        let source = BookSource {
+            rule_toc: Some(rule),
+            ..Default::default()
+        };
+        let (_, next_urls) =
+            RuleEngine.chapter_list(&source, html, "https://example.com/", None);
+        assert_eq!(next_urls, vec!["https://example.com/p2.html"]);
     }
 }
 

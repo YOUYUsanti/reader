@@ -234,6 +234,13 @@
                 <section ref="chapterSectionRef" class="cl-block cl-chapter-block">
                   <div class="cl-block-head">
                     <h4>章节</h4>
+                    <button
+                      v-if="!isLocalBook"
+                      class="cl-link"
+                      type="button"
+                      :disabled="detailBusy || refreshingToc || manifestLoading"
+                      @click="refreshTocManifest"
+                    >{{ refreshingToc ? '刷新目录中…' : '刷新目录' }}</button>
                   </div>
                   <div class="cl-chapter-tabs">
                     <button type="button" :class="{ active: chapterTab === 'missing' }" @click="chapterTab = 'missing'">
@@ -353,6 +360,7 @@
                   <div class="cl-more">
                     <button class="cl-ghost" type="button" @click="moreOpen = !moreOpen">更多</button>
                     <div v-if="moreOpen" class="cl-menu is-right">
+                      <button v-if="!isLocalBook" type="button" :disabled="detailBusy || refreshingToc || manifestLoading" @click="refreshTocManifestFromMenu">刷新目录</button>
                       <button type="button" :disabled="selected.failedCount === 0 || detailBusy" @click="retryAllFailed(selected)">重试失败章节</button>
                       <button type="button" :disabled="selected.failedCount === 0 || detailBusy || clearingFailures" @click="clearFailedRecords(selected)">清除失败记录</button>
                       <button v-if="canSwitchSource" type="button" :disabled="switchingSource" @click="openSourcePanelFromMenu">换书源</button>
@@ -466,7 +474,12 @@ const clearingFailures = ref(false)
 const sourcePanelOpen = ref(false)
 const switchingSource = ref(false)
 const taskOutcomes = ref<Record<string, CacheTaskOutcomeBanner>>({})
+const isLocalBook = computed(() => {
+  const origin = selected.value?.origin ?? ''
+  return origin === 'loc_book' || origin.startsWith('loc_') || origin.startsWith('local-')
+})
 const canSwitchSource = computed(() => !isWebUiMode() && !!selected.value && !!selected.value.origin && !selected.value.origin.startsWith('loc_'))
+const refreshingToc = ref(false)
 
 const manifest = ref<CacheManifest | null>(null)
 const manifestLoading = ref(false)
@@ -664,11 +677,11 @@ function resetChapterView() {
   selectedChapterUrls.value = new Set()
 }
 
-async function loadManifest(bookUrl: string) {
+async function loadManifest(bookUrl: string, refresh = false) {
   const token = ++manifestToken
   manifestLoading.value = true
   try {
-    const data = await getCacheManifest(bookUrl)
+    const data = await getCacheManifest(bookUrl, refresh)
     if (token !== manifestToken || selectedUrl.value !== bookUrl) return
     manifest.value = data
     if (data) {
@@ -683,11 +696,36 @@ async function loadManifest(bookUrl: string) {
         book.updatedAt = data.updatedAt
       }
     }
-  } catch {
+    return data
+  } catch (err) {
+    if (refresh) throw err
     if (token === manifestToken && selectedUrl.value === bookUrl) manifest.value = null
+    return null
   } finally {
     if (token === manifestToken) manifestLoading.value = false
   }
+}
+
+async function refreshTocManifest() {
+  if (!selected.value || isLocalBook.value || refreshingToc.value || detailBusy.value) return
+  const bookUrl = selected.value.bookUrl
+  refreshingToc.value = true
+  try {
+    const data = await loadManifest(bookUrl, true)
+    await refreshData()
+    const total = data ? data.chapters.filter((chapter) => !chapter.isVolume).length : 0
+    appStore.showToast(total > 0 ? `目录已同步，共 ${total} 章` : '目录已刷新', 'success')
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '刷新目录失败'
+    appStore.showToast(`刷新目录失败：${message}`, 'error')
+  } finally {
+    refreshingToc.value = false
+  }
+}
+
+function refreshTocManifestFromMenu() {
+  moreOpen.value = false
+  void refreshTocManifest()
 }
 
 function selectBook(bookUrl: string) {

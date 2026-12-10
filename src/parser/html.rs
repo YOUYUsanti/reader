@@ -300,7 +300,7 @@ fn parse_legacy_index_spec(selector: &str) -> Option<(&str, IndexMode, Vec<Index
         let Some(pos) = selector.rfind(delimiter) else {
             continue;
         };
-        let base = selector[..pos].trim();
+        let base = selector[..pos].trim().trim_end_matches('.');
         let tail = selector[pos + 1..].trim();
         if tail.is_empty() {
             continue;
@@ -1839,5 +1839,14 @@ mod tests {
         let all = extract_text(&el, "all").unwrap();
         assert!(all.contains("<script>"));
         assert!(all.contains("<style>"));
+    }
+
+    #[test]
+    fn select_text_list_supports_dot_bang_exclude_index() {
+        let doc = Html::parse_document(
+            r#"<div class="pages"><ul><li><a href="/p1">1</a></li><li><a href="/p2">2</a></li><li><a href="/p3">3</a></li></ul></div>"#,
+        );
+        let urls = select_text_list(&doc, "class.pages@tag.ul@tag.li.!0:-1@tag.a@href");
+        assert_eq!(urls, vec!["/p2"]);
     }
 }

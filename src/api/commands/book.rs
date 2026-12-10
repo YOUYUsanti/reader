@@ -1321,17 +1321,18 @@ pub async fn get_chapter_list_core(
         pagination.pending_urls.len()
     );
 
-    // Save first page to cache immediately
-    let _ = state
-        .book_service
-        .save_chapter_list_cache(&user_ns, &toc_url, &chapters)
-        .await;
-
-    // If there are more pages to fetch, do it in background
-    if !pagination.pending_urls.is_empty() {
+    // 仅当目录只有一页时才立即落盘；若仍有后续分页，把首屏与剩余页在内存中
+    // 合并去重后再一次性落盘，避免后台抓分页失败/中途退出时把残缺首页永久锁死。
+    if pagination.pending_urls.is_empty() {
+        let _ = state
+            .book_service
+            .save_chapter_list_cache(&user_ns, &toc_url, &chapters)
+            .await;
+    } else {
         let state_clone = state.clone();
         let user_ns_clone = user_ns;
         let toc_url_clone = toc_url.clone();
+        let first_page = chapters.clone();
 
         tokio::spawn(async move {
             tracing::debug!("starting background chapter fetch");
@@ -1341,25 +1342,23 @@ pub async fn get_chapter_list_core(
                 .await
             {
                 Ok(remaining) => {
-                    if !remaining.is_empty() {
-                        // Append to cache
-                        match state_clone
-                            .book_service
-                            .append_chapter_list_cache(&user_ns_clone, &toc_url_clone, &remaining)
-                            .await
-                        {
-                            Ok(all_chapters) => {
-                                tracing::debug!(
-                                    "background chapter fetch complete: {}",
-                                    all_chapters.len()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "failed to append background chapters to cache: {:?}",
-                                    e
-                                );
-                            }
+                    let merged = merge_paginated_chapters(first_page, remaining);
+                    match state_clone
+                        .book_service
+                        .save_chapter_list_cache(&user_ns_clone, &toc_url_clone, &merged)
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::debug!(
+                                "background chapter fetch complete: {}",
+                                merged.len()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "failed to save merged paginated chapters to cache: {:?}",
+                                e
+                            );
                         }
                     }
                 }
@@ -2981,6 +2980,8 @@ struct CacheBookOverview {
 pub struct CacheOverviewRequest {
     #[serde(rename = "bookUrl", alias = "url")]
     pub book_url: Option<String>,
+    #[serde(default)]
+    pub refresh: Option<bool>,
 }
 
 #[tauri::command]
@@ -2996,11 +2997,12 @@ pub async fn get_cache_manifest_core(
     req: CacheOverviewRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
+    let force_refresh = req.refresh.unwrap_or(false);
     let book_url = req
         .book_url
         .filter(|url| !url.trim().is_empty())
         .ok_or_else(|| AppError::BadRequest("bookUrl required".to_string()))?;
-    let Some(book) = state
+    let Some(mut book) = state
         .book_service
         .get_shelf_book(user_ns, &book_url)
         .await?
@@ -3011,33 +3013,73 @@ pub async fn get_cache_manifest_core(
         .toc_url
         .clone()
         .unwrap_or_else(|| book.book_url.clone());
-    // 打开某本书的缓存详情时才补目录：概览页不能逐本联网，但这里用户已经
-    // 明确选中这本书，没有目录就无法展示具体章节与自定义缓存。
-    let mut chapters = state
-        .book_service
-        .load_chapter_list_cache(user_ns, &toc_url)
-        .await
-        .ok()
-        .flatten()
-        .filter(|chapters| !chapters.is_empty());
-    if chapters.is_none() {
-        if let Ok(Some(source)) = state
+    let is_local = is_local_txt_origin(&book.origin)
+        || is_local_epub_origin(&book.origin)
+        || is_local_pdf_origin(&book.origin);
+
+    let mut chapters = if force_refresh && !is_local {
+        let source = state
             .book_source_service
             .get(user_ns, &book.origin)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("书源不存在: {}", book.origin)))?;
+        let list = state
+            .book_service
+            .get_chapter_list_with_cache(user_ns, &source, &toc_url, true)
+            .await?;
+        if list.is_empty() {
+            return Err(AppError::BadRequest("未抓取到目录章节，保留原缓存".to_string()));
+        }
+        let latest_title = list.last().map(|c| c.title.clone());
+        let total_num = Some(list.len() as i32);
+        book.total_chapter_num = total_num;
+        if latest_title.is_some() {
+            book.latest_chapter_title = latest_title.clone();
+        }
+        let _ = state
+            .book_service
+            .update_books_in_place(user_ns, |books| {
+                let Some(entry) = books.iter_mut().find(|b| b.book_url == book_url) else {
+                    return Ok(false);
+                };
+                entry.total_chapter_num = total_num;
+                if let Some(ref title) = latest_title {
+                    entry.latest_chapter_title = Some(title.clone());
+                }
+                Ok(true)
+            })
+            .await;
+        Some(list)
+    } else {
+        // 打开某本书的缓存详情时才补目录：概览页不能逐本联网，但这里用户已经
+        // 明确选中这本书，没有目录就无法展示具体章节与自定义缓存。
+        let mut cached = state
+            .book_service
+            .load_chapter_list_cache(user_ns, &toc_url)
             .await
-        {
-            if let Ok(list) = state
-                .book_service
-                .get_chapter_list(user_ns, &source, &toc_url)
+            .ok()
+            .flatten()
+            .filter(|chapters| !chapters.is_empty());
+        if cached.is_none() {
+            if let Ok(Some(source)) = state
+                .book_source_service
+                .get(user_ns, &book.origin)
                 .await
             {
-                if !list.is_empty() {
-                    chapters = Some(list);
+                if let Ok(list) = state
+                    .book_service
+                    .get_chapter_list(user_ns, &source, &toc_url)
+                    .await
+                {
+                    if !list.is_empty() {
+                        cached = Some(list);
+                    }
                 }
             }
         }
-    }
-    if let Some(chapters) = chapters {
+        cached
+    };
+    if let Some(chapters) = chapters.take() {
         let manifest = state
             .book_service
             .rebuild_cache_manifest(user_ns, &book, &chapters)
@@ -3543,6 +3585,20 @@ fn dedup_chapters(chapters: Vec<BookChapter>) -> Vec<BookChapter> {
         .into_iter()
         .filter(|chapter| seen.insert(chapter.url.clone()))
         .collect()
+}
+
+/// 合并首屏与后台分页章节并按 URL 去重、重编 `index`，避免残缺分页覆盖或索引断档。
+fn merge_paginated_chapters(
+    first_page: Vec<BookChapter>,
+    remaining: Vec<BookChapter>,
+) -> Vec<BookChapter> {
+    let mut combined = first_page;
+    combined.extend(remaining);
+    let mut deduped = dedup_chapters(combined);
+    for (idx, ch) in deduped.iter_mut().enumerate() {
+        ch.index = idx as i32;
+    }
+    deduped
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5572,6 +5628,7 @@ fn take_available_source_sse_matches(
 #[cfg(test)]
 mod tests {
     use super::{
+        merge_paginated_chapters,
         book_matches_delete_target, build_available_book_source_response,
         cache_count_for_shelf_display, dedup_chapters, fallback_available_book,
         dedup_txt_toc_rules, merge_book, normalize_txt_toc_rules, normalized_url_arg,
@@ -5778,6 +5835,45 @@ mod tests {
             .collect();
         let deduped = dedup_chapters(chapters);
         assert_eq!(deduped.len(), 5);
+    }
+
+    #[test]
+    fn merge_paginated_chapters_dedups_and_reindexes() {
+        let first_page = vec![
+            BookChapter {
+                title: "第一章".to_string(),
+                url: "u1".to_string(),
+                index: 0,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第二章".to_string(),
+                url: "u2".to_string(),
+                index: 1,
+                ..Default::default()
+            },
+        ];
+        let remaining = vec![
+            BookChapter {
+                title: "第二章(重复)".to_string(),
+                url: "u2".to_string(),
+                index: 9,
+                ..Default::default()
+            },
+            BookChapter {
+                title: "第三章".to_string(),
+                url: "u3".to_string(),
+                index: 10,
+                ..Default::default()
+            },
+        ];
+        let merged = merge_paginated_chapters(first_page, remaining);
+        let urls: Vec<&str> = merged.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(urls, vec!["u1", "u2", "u3"]);
+        assert_eq!(merged[0].index, 0);
+        assert_eq!(merged[1].index, 1);
+        assert_eq!(merged[1].title, "第二章");
+        assert_eq!(merged[2].index, 2);
     }
 
     fn local_txt_book(name: &str, author: &str) -> Book {
